@@ -4,7 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { applySkin, removeSkin, skinStatus } from "../src/injector.mjs";
+import {
+  applySkin,
+  deliverThemeSelectionResult,
+  deliverUpdateCheckResult,
+  removeSkin,
+  skinStatus,
+} from "../src/injector.mjs";
 
 function png(width, height, bytes = 24) {
   const result = Buffer.alloc(Math.max(bytes, 24));
@@ -18,8 +24,10 @@ function png(width, height, bytes = 24) {
 
 class FakeSession {
   static expressions = [];
+  static commands = [];
   constructor() { this.closed = false; }
   async open() { return this; }
+  async send(command) { FakeSession.commands.push(command); }
   async evaluate(expression) {
     FakeSession.expressions.push(expression);
     if (expression.includes("installed:")) {
@@ -62,12 +70,14 @@ async function fixture() {
         { id: "one", type: "page", url: "app://-/index.html", webSocketDebuggerUrl: "ws://127.0.0.1:9341/devtools/page/one" },
       ],
       Session: FakeSession,
+      currentVersion: "5.2.2",
     },
   };
 }
 
 test("applies the skin to the main window only, never the pet overlay", async () => {
   FakeSession.expressions = [];
+  FakeSession.commands = [];
   const { loaded, deps } = await fixture();
   const result = await applySkin({ loadedTheme: loaded, port: 9341, deps });
   assert.equal(result.applied, 1);
@@ -77,6 +87,7 @@ test("applies the skin to the main window only, never the pet overlay", async ()
   ]);
   assert.match(FakeSession.expressions[0], /heige-codex-skin-style/);
   assert.match(FakeSession.expressions[0], /data:image\/png;base64/);
+  assert.deepEqual(FakeSession.commands, ["Page.bringToFront"]);
 });
 
 test("keeps waiting when only the pet overlay renderer exists", async () => {
@@ -93,6 +104,7 @@ test("keeps waiting when only the pet overlay renderer exists", async () => {
 test("injects the in-app switcher menu with every loaded theme", async () => {
   FakeSession.expressions = [];
   const { loaded, deps } = await fixture();
+  loaded.manifest.previewFocus = { x: 50, y: 24 };
   const second = structuredClone(loaded);
   second.manifest.id = "night-city";
   second.manifest.name = "Night City";
@@ -101,6 +113,17 @@ test("injects the in-app switcher menu with every loaded theme", async () => {
   assert.match(FakeSession.expressions[0], /heige-codex-skin-menu/);
   assert.match(FakeSession.expressions[0], /"activeId":"demo"/);
   assert.match(FakeSession.expressions[0], /"night-city"/);
+  assert.match(FakeSession.expressions[0], /"previewFocus":\{"x":50,"y":24\}/);
+});
+
+test("keeps the menu resources while rendering the authoritative native selection", async () => {
+  FakeSession.expressions = [];
+  const { loaded, deps } = await fixture();
+
+  await applySkin({ loadedTheme: loaded, activeId: null, port: 9341, deps });
+
+  assert.match(FakeSession.expressions[0], /"activeId":null/);
+  assert.match(FakeSession.expressions[0], /"id":"demo"/);
 });
 
 test("passes the read-only persistence control descriptor into every main menu", async () => {
@@ -124,6 +147,7 @@ test("removes and checks the live style without persistent machinery", async () 
   FakeSession.expressions = [];
   const { deps } = await fixture();
   assert.equal((await removeSkin({ port: 9341, deps })).removed, 2, "pause 要连宠物悬浮层一起清理");
+  FakeSession.commands = [];
   const status = await skinStatus({ port: 9341, deps });
   assert.deepEqual(status.statuses, [{
     installed: true,
@@ -139,6 +163,7 @@ test("removes and checks the live style without persistent machinery", async () 
   assert.match(FakeSession.expressions[0], /remove\(\)/);
   assert.match(FakeSession.expressions[0], /heige-codex-skin-menu/);
   assert.match(FakeSession.expressions[0], /__heigeCodexSkinRuntime\?\.dispose/);
+  assert.deepEqual(FakeSession.commands, [], "后台状态读取不得抢前台焦点");
 });
 
 test("status exposes renderer control requests only to an explicit internal caller", async () => {
@@ -152,6 +177,91 @@ test("status exposes renderer control requests only to an explicit internal call
     skinStatus({ port: 9341, includeControlRequest: "true", deps }),
     /includeControlRequest 必须是布尔值/,
   );
+});
+
+test("status extracts only the exact renderer update request shape", async () => {
+  FakeSession.expressions = [];
+  const { deps } = await fixture();
+
+  await skinStatus({ port: 9341, includeControlRequest: true, deps });
+
+  const expression = FakeSession.expressions[0];
+  assert.match(expression, /request\.action === "check-update"/);
+  assert.match(expression, /"action", "capability", "generation", "requestId", "schemaVersion"/);
+});
+
+test("status extracts publish-user-theme and delete-user-theme for CDP fallback", async () => {
+  FakeSession.expressions = [];
+  const { deps } = await fixture();
+
+  await skinStatus({ port: 9341, includeControlRequest: true, deps });
+
+  const expression = FakeSession.expressions[0];
+  assert.match(expression, /request\.action === "publish-user-theme"/);
+  assert.match(expression, /request\.action === "delete-user-theme"/);
+  assert.match(expression, /data:image\\\/\(\?:png\|jpeg\|webp\)/);
+  assert.match(expression, /12_000_000/);
+});
+
+test("delivers an update result only through the current renderer callback", async () => {
+  FakeSession.expressions = [];
+  const { deps } = await fixture();
+  const result = await deliverUpdateCheckResult({
+    port: 9341,
+    generation: "a".repeat(32),
+    requestId: "b".repeat(32),
+    result: {
+      status: "latest",
+      currentVersion: "5.2.2",
+      latestVersion: "5.2.2",
+      releaseUrl:
+        "https://github.com/HeiGeAi/heige-codex-skin-studio/releases/tag/v5.2.2",
+    },
+    deps,
+  });
+
+  assert.equal(result.delivered, 1);
+  assert.match(FakeSession.expressions.at(-1), /receiveUpdateCheckResult/);
+  assert.match(FakeSession.expressions.at(-1), /"generation":"a{32}"/);
+});
+
+test("delivers a theme selection result through the current renderer callback", async () => {
+  FakeSession.expressions = [];
+  const { deps } = await fixture();
+  const result = await deliverThemeSelectionResult({
+    port: 9341,
+    requestId: "b".repeat(32),
+    themeId: "genshin-night",
+    revision: 8,
+    persistenceEnabled: false,
+    deps,
+  });
+
+  assert.equal(result.delivered, 1);
+  assert.match(FakeSession.expressions.at(-1), /receiveThemeSelectionResult/);
+  assert.match(FakeSession.expressions.at(-1), /"themeId":"genshin-night"/);
+  assert.match(FakeSession.expressions.at(-1), /"revision":8/);
+});
+
+test("rejects malformed update delivery before opening a renderer session", async () => {
+  FakeSession.expressions = [];
+  const { deps } = await fixture();
+  await assert.rejects(
+    deliverUpdateCheckResult({
+      port: 9341,
+      generation: "a".repeat(32),
+      requestId: "b".repeat(32),
+      result: {
+        status: "latest",
+        currentVersion: "5.2.2",
+        latestVersion: "5.2.2",
+        releaseUrl: "https://github.com/other/project/releases/tag/v5.2.2",
+      },
+      deps,
+    }),
+    /发布地址/,
+  );
+  assert.equal(FakeSession.expressions.length, 0);
 });
 
 test("one dead target does not abort injection into the survivors", async () => {

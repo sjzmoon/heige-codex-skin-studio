@@ -14,7 +14,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { createSingleImageTheme, listThemes } from "../src/theme-store.mjs";
+import {
+  createSingleImageTheme,
+  createSingleImageThemeFromBytes,
+  listThemes,
+  removeUserTheme,
+  resolveAndLoadTheme,
+} from "../src/theme-store.mjs";
 
 async function temporaryRoot(prefix) {
   return realpath(await mkdtemp(join(tmpdir(), prefix)));
@@ -47,6 +53,61 @@ test("creates a theme from one local image without a build pipeline", async () =
   assert.deepEqual((await listThemes({ roots: [join(root, "themes")] })).map((item) => item.id), [created.id]);
 });
 
+test("a name cut at a separator produces a valid theme id", async () => {
+  const storeRoot = await temporaryRoot("heige-long-name-");
+  const name = "Cozy Autumn Sunset Over The Golden Lake Wallpaper";
+  const created = await createSingleImageThemeFromBytes({
+    bytes: png(640, 360),
+    extension: ".png",
+    name,
+    storeRoot,
+  });
+
+  assert.match(created.id, /^cozy-autumn-sunset-over-the-golden-lake-[a-f0-9]+$/);
+  assert.equal((await listThemes({ roots: [storeRoot] }))[0].name, name);
+});
+
+test("createSingleImageThemeFromBytes matches path-based create and is idempotent", async () => {
+  const root = await temporaryRoot("heige-theme-bytes-");
+  const storeRoot = join(root, "themes");
+  const bytes = png(320, 180);
+  const first = await createSingleImageThemeFromBytes({
+    bytes,
+    extension: ".png",
+    name: "Byte Skin",
+    storeRoot,
+    colors: { accent: "#112233", secondary: "#223344", surface: "#334455", text: "#445566" },
+  });
+  const second = await createSingleImageThemeFromBytes({
+    bytes,
+    extension: ".png",
+    name: "Byte Skin",
+    storeRoot,
+    colors: { accent: "#112233", secondary: "#223344", surface: "#334455", text: "#445566" },
+  });
+  assert.equal(first.id, second.id);
+  assert.equal(first.path, second.path);
+  assert.match(first.id, /^byte-skin-/);
+  await removeUserTheme({ storeRoot, id: first.id });
+  await assert.rejects(
+    () => resolveAndLoadTheme({ roots: [storeRoot], id: first.id }),
+    /找不到主题/,
+  );
+});
+
+test("createSingleImageThemeFromBytes rejects oversized buffers", async () => {
+  const root = await temporaryRoot("heige-theme-bytes-big-");
+  await assert.rejects(
+    () => createSingleImageThemeFromBytes({
+      bytes: png(640, 360, 9 * 1024 * 1024),
+      extension: ".png",
+      name: "Too Big",
+      storeRoot: join(root, "themes"),
+    }),
+    /8MB/,
+  );
+});
+
 test("rejects unsupported source files", async () => {
   const root = await temporaryRoot("heige-theme-");
   const image = join(root, "source.gif");
@@ -69,6 +130,38 @@ test("listThemes skips well-formed JSON with a bad shape instead of crashing", a
 
   const themes = await listThemes({ roots: [root] });
   assert.deepEqual(themes.map((t) => t.name), ["Good"]);
+});
+
+test("resolveAndLoadTheme loads only the target theme by id", async () => {
+  const root = await temporaryRoot("heige-resolve-");
+  const storeRoot = join(root, "themes");
+  const image = join(root, "source.png");
+  await writeFile(image, png(640, 360));
+  const first = await createSingleImageTheme({
+    imagePath: image,
+    name: "Resolve One",
+    storeRoot,
+  });
+  const second = await createSingleImageTheme({
+    imagePath: image,
+    name: "Resolve Two",
+    storeRoot,
+  });
+  assert.notEqual(first.id, second.id);
+
+  const resolved = await resolveAndLoadTheme({ roots: [storeRoot], id: second.id });
+  assert.equal(resolved.selected.id, second.id);
+  assert.equal(resolved.loadedTheme.manifest.id, second.id);
+  assert.equal(resolved.selected.path, second.path);
+
+  await assert.rejects(
+    resolveAndLoadTheme({ roots: [storeRoot], id: "missing-theme" }),
+    /找不到主题/,
+  );
+  await assert.rejects(
+    resolveAndLoadTheme({ roots: [storeRoot], id: "../escape" }),
+    /invalid/,
+  );
 });
 
 test("createSingleImageTheme rejects oversized source images", async () => {

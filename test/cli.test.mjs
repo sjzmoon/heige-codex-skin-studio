@@ -5,20 +5,28 @@ import test from "node:test";
 import {
   acquireEphemeralControllerLease,
   controllerInjectionPreference,
+  controllerTickWaitMs,
   createBackgroundReadinessVerifier,
+  createControllerPortOwnerValidator,
   createWindowsRuntimeProbe,
   enforceLegacyMigrationFence,
   enforceMacosInstallFence,
+  ensureSoleWindowsBackgroundController,
   migrateLegacyLifecycle,
   normalizeWindowsBackgroundStatus,
   offlineDisablePersistence,
   parseMacosInstallAuthorization,
   probeWindowsCdpProcess,
+  probeWindowsNativeProcess,
+  probeWindowsNativeProcessFromSnapshot,
+  productionLockOptions,
   productionPreflight,
   runCli,
   runControllerProcess,
+  spawnWindowsRestartIntoCdp,
   validatePortOwner,
   waitForAppliedSkin,
+  withLockHeldRetry,
 } from "../src/cli.mjs";
 
 import { CODEX_RENDERER_ORIGIN, DEFAULT_THEME_ID } from "../src/constants.mjs";
@@ -39,6 +47,15 @@ function deps(overrides = {}) {
   };
 }
 
+test("production state locks compact ownership chains before the default limit", async () => {
+  const options = await productionLockOptions({
+    stateRoot: "/tmp/heige-production-lock-test",
+    lockPath: "/tmp/heige-production-lock-test/operation.lock",
+  }, process.platform);
+
+  assert.equal(options.compactionThreshold, 8);
+});
+
 function lifecycleDeps(overrides = {}) {
   // 用 === undefined 而不是 ??：initialState: null 要能表达「状态文件不存在」。
   let state = overrides.initialState === undefined ? {
@@ -54,6 +71,9 @@ function lifecycleDeps(overrides = {}) {
     controller: [],
     createController: [],
     detached: [],
+    lifecycleActions: [],
+    launcherLock: [],
+    launcherLogs: [],
     offlineDisable: [],
     migrate: [],
     preflight: [],
@@ -61,9 +81,18 @@ function lifecycleDeps(overrides = {}) {
     runController: [],
   };
   const controller = {
-    pause: async () => ({ mode: "paused" }),
-    resume: async () => ({ mode: "active" }),
-    restore: async () => ({ mode: "restoring", persistenceEnabled: false }),
+    pause: async () => {
+      calls.lifecycleActions.push("pause");
+      return { mode: "paused" };
+    },
+    resume: async () => {
+      calls.lifecycleActions.push("resume");
+      return { mode: "active" };
+    },
+    restore: async () => {
+      calls.lifecycleActions.push("restore");
+      return { mode: "restoring", persistenceEnabled: false };
+    },
     setPersistence: async ({ expectedRevision, enabled }) => {
       calls.controller.push({ expectedRevision, enabled });
       state = { ...state, persistenceEnabled: enabled, revision: state.revision + 1 };
@@ -73,6 +102,9 @@ function lifecycleDeps(overrides = {}) {
     stop: async () => ({ stopped: true }),
   };
   const fixture = deps({
+    // 生命周期夹具默认模拟 macOS：在 Windows 主机上跑测时也不要落到 process.platform=win32，
+    // 否则会误触 WINDOWS_LIFECYCLE_WRAPPER_REQUIRED。Windows 专用用例自行覆盖 platform: "win32"。
+    platform: "darwin",
     nodeVersion: "v22.14.0",
     readState: async () => structuredClone(state),
     preflightLifecycle: async (input) => {
@@ -103,6 +135,14 @@ function lifecycleDeps(overrides = {}) {
     restartDetached: async (input) => {
       calls.detached.push(structuredClone(input));
       return { queued: true };
+    },
+    ensureLauncherOperationLock: async (input) => {
+      calls.launcherLock.push(structuredClone(input));
+      return { recovered: false };
+    },
+    logLauncherError: async (error) => {
+      calls.launcherLogs.push({ code: error?.code ?? null, message: error?.message ?? String(error) });
+      return true;
     },
     offlineDisablePersistence: async (input) => {
       calls.offlineDisable.push(structuredClone(input));
@@ -344,6 +384,44 @@ test("rejects unknown commands and missing options", async () => {
   await assert.rejects(() => runCli(["launch"], deps()), /未知命令/);
 });
 
+test("--app 闸门：未知产品拒绝，WorkBuddy 拒常驻但放行只读命令", async () => {
+  await assert.rejects(() => runCli(["list", "--app", "cursor"], deps()), /--app 只能是 codex 或 workbuddy/);
+  // 常驻开关走 renderer 回调控制服务，WorkBuddy 的 file:// renderer 发的是 Origin: null，
+  // 放行等于掏空 CSRF 校验，所以两个方向的 set-persistence 都必须明确报错而不是悄悄降级
+  for (const flag of ["true", "false"]) {
+    await assert.rejects(
+      () => runCli(["set-persistence", flag, "--app", "workbuddy"], deps()),
+      /WorkBuddy 这一版只支持一次性皮肤（apply \/ enable-skin \/ restore），暂不支持常驻/,
+    );
+  }
+  // 只读命令不碰宿主进程，--app workbuddy 必须照常工作
+  assert.deepEqual(await runCli(["list", "--app", "workbuddy"], deps()), [
+    { id: "miku-488137", name: "Miku", path: "/bundle/themes/miku-488137" },
+  ]);
+});
+
+test("HEIGE_SKIN_APP 环境变量是 --app 的回退，命令行显式值优先", async () => {
+  const saved = process.env.HEIGE_SKIN_APP;
+  try {
+    process.env.HEIGE_SKIN_APP = "workbuddy";
+    await assert.rejects(
+      () => runCli(["set-persistence", "false"], deps()),
+      /暂不支持常驻/,
+    );
+    // 显式 --app codex 盖过环境变量，Codex 的常驻路径不受影响
+    const fx = lifecycleDeps();
+    assert.deepEqual(await runCli(["set-persistence", "false", "--app", "codex"], fx.deps), {
+      persistenceEnabled: false,
+      revision: 6,
+    });
+    process.env.HEIGE_SKIN_APP = "cursor";
+    await assert.rejects(() => runCli(["list"], deps()), /--app 只能是/);
+  } finally {
+    if (saved === undefined) delete process.env.HEIGE_SKIN_APP;
+    else process.env.HEIGE_SKIN_APP = saved;
+  }
+});
+
 test("running through a bin symlink still executes instead of silently no-op", async () => {
   const { execFile } = await import("node:child_process");
   const { promisify } = await import("node:util");
@@ -388,6 +466,61 @@ test("Windows CLI help directs session lifecycle work to PowerShell or batch wra
   assert.match(help.lifecycleContract, /scripts\/windows\/apply\.ps1/);
   assert.match(help.lifecycleContract, /scripts\/windows\/enable-skin\.bat/);
   assert.match(help.lifecycleContract, /scripts\/windows\/restore\.ps1/);
+  assert.match(help.lifecycleContract, /scripts\/windows\/enable-loopback\.ps1/);
+  assert.match(help.lifecycleContract, /scripts\/windows\/enable-loopback\.bat/);
+  assert.match(help.lifecycleContract, /scripts\/windows\/uninstall\.ps1/);
+  assert.match(help.lifecycleContract, /scripts\/windows\/uninstall\.bat/);
+});
+
+test("Windows doctor decouples debug flags from HTTP reachability and reports loopback isolation", async () => {
+  const storeRoot = "C:\\Program Files\\WindowsApps\\OpenAI.Codex_1.0.0.0_x64__abc";
+  const snapshot = validateWindowsRuntimeSnapshot({
+    schemaVersion: 1,
+    app: {
+      kind: "StoreAumid",
+      executablePath: null,
+      installPath: storeRoot,
+      productName: "Codex",
+      packageFullName: "OpenAI.Codex_1.0.0.0_x64__abc",
+      aumid: "OpenAI.Codex_abc!App",
+      launchTarget: "aumid:OpenAI.Codex_abc!App",
+    },
+    nodePath: "C:\\Program Files\\nodejs\\node.exe",
+    processes: [{
+      pid: 4242,
+      parentProcessId: 100,
+      executablePath: `${storeRoot}\\ChatGPT.exe`,
+      startedAt: "2026-07-17T08:00:00.0000000Z",
+    }],
+    listeners: [{
+      pid: 4242,
+      executablePath: `${storeRoot}\\ChatGPT.exe`,
+      startedAt: "2026-07-17T08:00:00.0000000Z",
+      processName: "chatgpt",
+      localAddress: "127.0.0.1",
+      localPort: 9341,
+    }],
+  });
+  const result = await runCli(["doctor", "--port", "9341"], {
+    platform: "win32",
+    queryWindowsRuntime: async () => snapshot,
+    runtimeDiagnostics: async () => ({
+      appVersion: "26.727.6591.0",
+      processRunning: true,
+      processHasDebugFlag: true,
+      portOpen: false,
+      portBrowser: null,
+    }),
+    queryWindowsLoopbackExempt: async ({ packageFamilyName }) => {
+      assert.equal(packageFamilyName, "OpenAI.Codex_abc");
+      return false;
+    },
+  });
+  assert.equal(result.processHasDebugFlag, true);
+  assert.equal(result.portOpen, false);
+  assert.equal(result.loopbackExempt, false);
+  assert.equal(result.loopbackIsolated, true);
+  assert.match(result.diagnosis, /^loopback-isolated/);
 });
 
 test("apply validates everything and registers only an ephemeral current-session controller", async () => {
@@ -434,6 +567,251 @@ test("apply prefer-stored uses authoritative lastNonNative only when Theme is om
   const explicit = make();
   await runCli(["apply", "--prefer-stored", "--theme", "miku-488137"], explicit.deps);
   assert.equal(explicit.calls.registerEphemeral[0].themeId, "miku-488137");
+});
+
+test("launcher-apply binds the Bundle version, restores lastNonNative, and stays session-only", async () => {
+  const lastThemeId = "genshin-night";
+  const fx = lifecycleDeps({
+    initialState: {
+      schemaVersion: 2,
+      persistenceEnabled: false,
+      selectedThemeId: lastThemeId,
+      lastNonNativeThemeId: lastThemeId,
+      controlToken: Buffer.alloc(32, 30).toString("base64url"),
+      lastTransitionNonce: null,
+      revision: 5,
+    },
+    listThemes: async () => [
+      { id: "miku-488137", name: "Miku", path: "/bundle/themes/miku-488137" },
+      { id: lastThemeId, name: "Genshin", path: `/bundle/themes/${lastThemeId}` },
+    ],
+    readCurrentPackageVersion: async () => "5.5.4",
+  });
+
+  const result = await runCli([
+    "launcher-apply",
+    "--launcher-version",
+    "5.5.4",
+    "--port",
+    "9341",
+  ], fx.deps);
+
+  assert.deepEqual(result, { mode: "active", persistenceEnabled: false });
+  assert.equal(fx.calls.registerEphemeral.at(-1).themeId, lastThemeId);
+  assert.deepEqual(fx.calls.launcherLock, [{ port: 9341 }]);
+  assert.equal(fx.calls.controller.length, 0);
+  assert.equal(fx.state.persistenceEnabled, false);
+  await assert.rejects(
+    runCli(["launcher-apply", "--launcher-version", "5.5.3"], fx.deps),
+    /版本.*不匹配|重新运行安装器/,
+  );
+  assert.equal(fx.calls.launcherLogs.length, 1);
+  assert.match(fx.calls.launcherLogs[0].message, /5\.5\.3.*5\.5\.4/);
+});
+
+test("launcher-state returns the WorkBuddy card without probing its runtime port", async () => {
+  const discoveryCalls = [];
+  const result = await runCli(["launcher-state", "--app", "workbuddy"], deps({
+    platform: "darwin",
+    nodeVersion: "v22.14.0",
+    readState: async () => ({ lastNonNativeThemeId: "miku-488137" }),
+    discoverCodex: async (input) => {
+      discoveryCalls.push(input);
+      return {
+        appFound: true,
+        app: "/Applications/WorkBuddy.app",
+      };
+    },
+    listThemes: async () => [{
+      id: "miku-488137",
+      name: "Miku 488137",
+      path: "/bundle/themes/miku-488137",
+    }],
+  }));
+
+  assert.deepEqual(result, {
+    schemaVersion: 1,
+    product: "workbuddy",
+    productName: "WorkBuddy",
+    appInstalled: true,
+    appPath: "/Applications/WorkBuddy.app",
+    themeId: "miku-488137",
+    themeName: "Miku 488137",
+    mode: "one-shot",
+  });
+  assert.deepEqual(discoveryCalls, [{ product: "workbuddy" }]);
+});
+
+test("launcher-state rejects options outside its fixed product selector", async () => {
+  await assert.rejects(
+    runCli(["launcher-state", "--port", "9341"], deps()),
+    /无法识别的参数：--port/,
+  );
+});
+
+test("launcher-apply version-binds WorkBuddy while preserving one-shot semantics", async () => {
+  const fx = lifecycleDeps({
+    initialState: {
+      schemaVersion: 2,
+      persistenceEnabled: false,
+      selectedThemeId: "miku-488137",
+      lastNonNativeThemeId: "miku-488137",
+      controlToken: Buffer.alloc(32, 17).toString("base64url"),
+      lastTransitionNonce: null,
+      revision: 8,
+    },
+    readCurrentPackageVersion: async () => "5.5.10",
+  });
+
+  const result = await runCli([
+    "launcher-apply",
+    "--launcher-version",
+    "5.5.10",
+    "--app",
+    "workbuddy",
+    "--port",
+    "9342",
+  ], fx.deps);
+
+  assert.deepEqual(result, { mode: "active", persistenceEnabled: false });
+  assert.deepEqual(fx.calls.launcherLock, [{ port: 9342 }]);
+  assert.equal(fx.calls.registerEphemeral.at(-1).themeId, "miku-488137");
+  assert.equal(fx.calls.registerEphemeral.at(-1).preferStored, true);
+  assert.equal(fx.calls.controller.length, 0);
+});
+
+test("launcher-apply preserves its command identity across a native Codex restart", async () => {
+  const fx = lifecycleDeps({
+    readCurrentPackageVersion: async () => "5.5.4",
+    preflightLifecycle: async ({ requirePort }) => {
+      if (requirePort) {
+        const error = new Error("当前 Codex 是原生启动");
+        error.code = "CDP_NOT_OWNED";
+        throw error;
+      }
+      return {
+        appPath: "/Applications/ChatGPT.app",
+        nodePath: "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node",
+        process: {
+          pid: 5252,
+          executablePath: "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT",
+          startedAt: "Fri Jul 17 09:00:00 2026",
+        },
+      };
+    },
+  });
+
+  assert.deepEqual(await runCli([
+    "launcher-apply",
+    "--launcher-version",
+    "5.5.4",
+  ], fx.deps), {
+    mode: "restarting",
+    persistenceEnabled: false,
+    queued: true,
+  });
+  assert.deepEqual(fx.calls.detached.at(-1).afterLaunch, {
+    command: "launcher-apply",
+    launcherVersion: "5.5.4",
+    themeId: "miku-488137",
+  });
+  assert.deepEqual(fx.calls.launcherLock, [{ port: 9341 }]);
+});
+
+test("launcher-close version-binds the product and pauses only the current skin session", async () => {
+  const fx = lifecycleDeps({
+    readCurrentPackageVersion: async () => "5.5.13",
+    initialState: {
+      schemaVersion: 2,
+      persistenceEnabled: true,
+      selectedThemeId: "genshin-night",
+      lastNonNativeThemeId: "genshin-night",
+      controlToken: Buffer.alloc(32, 44).toString("base64url"),
+      lastTransitionNonce: null,
+      revision: 7,
+    },
+  });
+
+  assert.deepEqual(await runCli([
+    "launcher-close",
+    "--launcher-version",
+    "5.5.13",
+    "--app",
+    "workbuddy",
+    "--port",
+    "9342",
+  ], fx.deps), { mode: "paused" });
+  assert.deepEqual(fx.calls.launcherLock, [{ port: 9342 }]);
+  assert.deepEqual(fx.calls.lifecycleActions, ["pause"]);
+  assert.equal(fx.calls.preflight.at(-1).command, "launcher-close");
+  assert.equal(fx.calls.preflight.at(-1).requirePort, true);
+  assert.equal(fx.state.persistenceEnabled, true);
+  assert.equal(fx.state.lastNonNativeThemeId, "genshin-night");
+
+  await assert.rejects(
+    runCli(["launcher-close", "--launcher-version", "5.5.12"], fx.deps),
+    /版本.*不匹配|重新运行安装器/,
+  );
+});
+
+test("launcher-close is idempotent when the product already has no owned skin port", async () => {
+  const fx = lifecycleDeps({
+    readCurrentPackageVersion: async () => "5.5.13",
+    preflightLifecycle: async () => {
+      const error = new Error("当前产品已经是原生界面");
+      error.code = "CDP_NOT_OWNED";
+      throw error;
+    },
+  });
+
+  assert.deepEqual(await runCli([
+    "launcher-close",
+    "--launcher-version",
+    "5.5.13",
+  ], fx.deps), { mode: "closed" });
+  assert.deepEqual(fx.calls.lifecycleActions, []);
+  assert.equal(fx.calls.createController.length, 0);
+});
+
+test("launcher-repair force-restarts and resumes through the version-bound launcher command", async () => {
+  const fx = lifecycleDeps({
+    readCurrentPackageVersion: async () => "5.5.13",
+    initialState: {
+      schemaVersion: 2,
+      persistenceEnabled: false,
+      selectedThemeId: "genshin-night",
+      lastNonNativeThemeId: "genshin-night",
+      controlToken: Buffer.alloc(32, 45).toString("base64url"),
+      lastTransitionNonce: null,
+      revision: 9,
+    },
+    listThemes: async () => [
+      { id: "miku-488137", name: "Miku", path: "/bundle/themes/miku-488137" },
+      { id: "genshin-night", name: "Genshin", path: "/bundle/themes/genshin-night" },
+    ],
+  });
+
+  assert.deepEqual(await runCli([
+    "launcher-repair",
+    "--launcher-version",
+    "5.5.13",
+    "--port",
+    "9341",
+  ], fx.deps), {
+    mode: "restarting",
+    persistenceEnabled: false,
+    queued: true,
+  });
+  assert.deepEqual(fx.calls.launcherLock, [{ port: 9341 }]);
+  assert.equal(fx.calls.registerEphemeral.length, 0);
+  assert.equal(fx.calls.preflight.at(-1).command, "launcher-repair");
+  assert.deepEqual(fx.calls.detached.at(-1).afterLaunch, {
+    command: "launcher-apply",
+    launcherVersion: "5.5.13",
+    themeId: "genshin-night",
+  });
+  assert.equal(fx.state.persistenceEnabled, false);
+  assert.equal(fx.state.lastNonNativeThemeId, "genshin-night");
 });
 
 test("launcher restores the last theme after a native restart and CLI cannot re-enable persistence", async () => {
@@ -506,6 +884,124 @@ test("launcher restores the last theme after a native restart and CLI cannot re-
   assert.equal(fx.state.persistenceEnabled, false, "only the top-menu switch may enable persistence");
 });
 
+test("withLockHeldRetry retries bounded LOCK_HELD then succeeds", async () => {
+  let attempts = 0;
+  const waits = [];
+  const value = await withLockHeldRetry(async () => {
+    attempts += 1;
+    if (attempts < 3) {
+      const error = new Error("LOCK_HELD: operation controller:start is held by live pid 31060");
+      error.code = "LOCK_HELD";
+      throw error;
+    }
+    return "applied";
+  }, {
+    delaysMs: [5, 7, 9],
+    wait: async (milliseconds) => { waits.push(milliseconds); },
+  });
+  assert.equal(value, "applied");
+  assert.equal(attempts, 3);
+  assert.deepEqual(waits, [5, 7]);
+});
+
+test("withLockHeldRetry does not retry non-LOCK_HELD failures", async () => {
+  let attempts = 0;
+  await assert.rejects(withLockHeldRetry(async () => {
+    attempts += 1;
+    throw new Error("boom");
+  }, {
+    delaysMs: [5, 7],
+    wait: async () => {
+      throw new Error("should not wait");
+    },
+  }), /boom/);
+  assert.equal(attempts, 1);
+});
+
+test("withLockHeldRetry retries bounded LOCK_MALFORMED then succeeds", async () => {
+  let attempts = 0;
+  const waits = [];
+  const value = await withLockHeldRetry(async () => {
+    attempts += 1;
+    if (attempts < 2) {
+      const error = new Error("LOCK_MALFORMED: Windows owner directory lacks owner.json");
+      error.code = "LOCK_MALFORMED";
+      throw error;
+    }
+    return "claimed";
+  }, {
+    delaysMs: [3, 5],
+    wait: async (milliseconds) => { waits.push(milliseconds); },
+  });
+  assert.equal(value, "claimed");
+  assert.equal(attempts, 2);
+  assert.deepEqual(waits, [3]);
+});
+
+test("withLockHeldRetry retries bounded LOCK_PERMISSIONS then succeeds", async () => {
+  let attempts = 0;
+  const waits = [];
+  const value = await withLockHeldRetry(async () => {
+    attempts += 1;
+    if (attempts < 2) {
+      const error = new Error("LOCK_PERMISSIONS: Windows owner directory ACL cannot be healed safely");
+      error.code = "LOCK_PERMISSIONS";
+      throw error;
+    }
+    return "healed";
+  }, {
+    delaysMs: [2, 4],
+    wait: async (milliseconds) => { waits.push(milliseconds); },
+  });
+  assert.equal(value, "healed");
+  assert.equal(attempts, 2);
+  assert.deepEqual(waits, [2]);
+});
+
+test("withLockHeldRetry retries bounded LOCK_DISAPPEARED then succeeds", async () => {
+  let attempts = 0;
+  const waits = [];
+  const value = await withLockHeldRetry(async () => {
+    attempts += 1;
+    if (attempts < 2) {
+      const error = new Error("LOCK_DISAPPEARED: Windows owner directory disappeared");
+      error.code = "LOCK_DISAPPEARED";
+      throw error;
+    }
+    return "recovered";
+  }, {
+    delaysMs: [2, 4],
+    wait: async (milliseconds) => { waits.push(milliseconds); },
+  });
+  assert.equal(value, "recovered");
+  assert.equal(attempts, 2);
+  assert.deepEqual(waits, [2]);
+});
+
+test("ensureSoleWindowsBackgroundController invokes orphan stopper with ExcludePid", async () => {
+  const calls = [];
+  const result = await ensureSoleWindowsBackgroundController({
+    taskName: "HeiGe Codex Skin Studio Test 5f8a771e-4997-4c34-89d8-9e37c9f80211",
+    stateDirectory: "C:\\Users\\Administrator\\AppData\\Roaming\\HeiGeCodexSkinStudio-test",
+    excludePid: 4242,
+    powershellPath: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+    scheduledTaskScriptPath: "C:\\repo\\scripts\\windows\\lib\\scheduled-task.ps1",
+    env: { SystemRoot: "C:\\Windows" },
+    execFileImpl: async (file, args) => {
+      calls.push({ file, args });
+      return {
+        stdout: JSON.stringify({ StoppedCount: 2, StoppedPids: [1001, 1002] }),
+        stderr: "",
+      };
+    },
+  });
+  assert.deepEqual(result, { stoppedCount: 2, stoppedPids: [1001, 1002] });
+  assert.equal(calls[0].file, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+  assert.match(calls[0].args.at(-1), /Stop-HeiGeBackgroundControllerProcesses/);
+  assert.match(calls[0].args.at(-1), /ExcludePid 4242/);
+  assert.match(calls[0].args.at(-1), /5f8a771e-4997-4c34-89d8-9e37c9f80211/);
+});
+
 test("apply confirmation rejects a partial multi-window status result", async () => {
   const partial = {
     statuses: [{ installed: true, themeId: "miku-488137" }],
@@ -522,7 +1018,34 @@ test("apply confirmation rejects a partial multi-window status result", async ()
     themeId: "miku-488137",
     attempts: 1,
     wait: async () => {},
+    progress: () => {},
   }), /未确认皮肤已应用/);
+});
+
+test("waitForAppliedSkin emits progress while confirmation is pending", async () => {
+  const messages = [];
+  let calls = 0;
+  await waitForAppliedSkin({
+    deps: {
+      skinStatus: async () => {
+        calls += 1;
+        if (calls < 3) {
+          return { statuses: [], failed: [], results: { succeeded: [], failed: [] } };
+        }
+        return {
+          statuses: [{ installed: true, mode: "active", themeId: "miku-488137" }],
+          failed: [],
+          results: { succeeded: [{ id: "main" }], failed: [] },
+        };
+      },
+    },
+    port: 9341,
+    themeId: "miku-488137",
+    attempts: 5,
+    wait: async () => {},
+    progress: (message) => messages.push(message),
+  });
+  assert.ok(messages.some((message) => /无需点击/.test(message)));
 });
 
 test("apply on a native Codex queues one detached CDP restart and applies only after restart", async () => {
@@ -549,6 +1072,23 @@ test("apply on a native Codex queues one detached CDP restart and applies only a
   assert.deepEqual(result, { mode: "restarting", persistenceEnabled: false, queued: true });
   assert.equal(fx.calls.registerEphemeral.length, 0);
   assert.equal(fx.calls.detached.length, 1);
+  assert.deepEqual(fx.calls.detached[0].afterLaunch, {
+    command: "apply",
+    themeId: "miku-488137",
+  });
+});
+
+test("apply --restart forces one detached restart even when the CDP session is healthy", async () => {
+  const fx = lifecycleDeps();
+  const result = await runCli(["apply", "--restart", "--theme", "miku-488137"], fx.deps);
+  assert.deepEqual(result, { mode: "restarting", persistenceEnabled: false, queued: true });
+  assert.equal(fx.calls.registerEphemeral.length, 0, "强制重启不得向旧会话注入");
+  assert.equal(fx.calls.detached.length, 1);
+  assert.equal(
+    fx.calls.detached[0].preflight.process.pid,
+    4242,
+    "分离动作必须携带在运行进程身份，供退出步骤校验",
+  );
   assert.deepEqual(fx.calls.detached[0].afterLaunch, {
     command: "apply",
     themeId: "miku-488137",
@@ -1037,6 +1577,10 @@ test("macOS install authorization parser rejects unknown fields and noncanonical
 });
 
 test("recovery-cleared install journal rejects stale foreground and background under the real state lock", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("POSIX private-directory mode 0700 is not enforceable on Windows NTFS");
+    return;
+  }
   const { chmod, mkdir, mkdtemp, realpath, rm } = await import("node:fs/promises");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
@@ -1698,6 +2242,10 @@ test("controller CLI rejects dynamic handshake credentials outside the one-shot 
 });
 
 test("long-lived Windows controller forwards a fixed background identity without dynamic credentials", async () => {
+  const { normalize: pathNormalize, join: pathJoin } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  // controllerPaths 要求「平台 normalize 后不变」的绝对路径；勿硬编码 /tmp（在 win32 上会被改成反斜杠）。
+  const isolatedStateDirectory = pathNormalize(pathJoin(tmpdir(), "heige-controller-isolated"));
   const taskName = "HeiGe Codex Skin Studio Test 123e4567-e89b-42d3-a456-426614174000";
   const fx = lifecycleDeps();
   await runCli([
@@ -1709,7 +2257,7 @@ test("long-lived Windows controller forwards a fixed background identity without
     "--task-name",
     taskName,
     "--state-directory",
-    "/tmp/heige-controller-isolated",
+    isolatedStateDirectory,
   ], fx.deps);
   assert.equal(fx.calls.createController[0].background, true);
   assert.equal(fx.calls.runController[0].startupHandshake, null);
@@ -1803,6 +2351,103 @@ test("background login with no one-shot request follows the latest revision with
   });
   assert.equal(result.revision, 19, "a later theme CAS revision must not break login startup");
   assert.deepEqual(events, ["claim", "start", "stop"]);
+});
+
+test("a healthy background controller keeps the ten-second interaction cadence", async () => {
+  const waits = [];
+  const result = await runControllerProcess({
+    start: async () => ({
+      action: "idle",
+      mode: "active",
+      persistenceEnabled: true,
+      revision: 19,
+    }),
+    tick: async () => ({
+      action: "unregister",
+      mode: "native",
+      persistenceEnabled: false,
+      revision: 20,
+    }),
+    stop: async () => {},
+  }, {
+    paths: { stateRoot: "/private/state" },
+    wait: async (milliseconds) => waits.push(milliseconds),
+  });
+
+  assert.equal(result.action, "unregister");
+  assert.deepEqual(waits, [10_000]);
+});
+
+test("controller tick wait uses one-second cadence for interactive follow-ups", () => {
+  assert.equal(controllerTickWaitMs({ action: "idle" }), 10_000);
+  assert.equal(controllerTickWaitMs({ action: "idle", interactive: true }), 1_000);
+  assert.equal(controllerTickWaitMs({ action: "relaunch" }), 1_000);
+  assert.equal(controllerTickWaitMs({ action: "inject" }), 1_000);
+  assert.equal(controllerTickWaitMs({ action: "wait-for-app" }), 1_000);
+});
+
+test("an interactive controller tick uses the one-second cadence before the next tick", async () => {
+  const waits = [];
+  let ticks = 0;
+  const result = await runControllerProcess({
+    start: async () => ({
+      action: "relaunch",
+      mode: "active",
+      persistenceEnabled: true,
+      revision: 19,
+    }),
+    tick: async () => {
+      ticks += 1;
+      if (ticks === 1) {
+        return {
+          action: "idle",
+          mode: "active",
+          persistenceEnabled: true,
+          revision: 19,
+          interactive: true,
+        };
+      }
+      return {
+        action: "unregister",
+        mode: "native",
+        persistenceEnabled: false,
+        revision: 20,
+      };
+    },
+    stop: async () => {},
+  }, {
+    paths: { stateRoot: "/private/state" },
+    wait: async (milliseconds) => waits.push(milliseconds),
+  });
+
+  assert.equal(result.action, "unregister");
+  assert.deepEqual(waits, [1_000, 1_000]);
+});
+
+test("Windows background readiness verifier waits up to thirty-five seconds for handshake", async () => {
+  const waits = [];
+  const verifier = createBackgroundReadinessVerifier({
+    stateRoot: "/private/state",
+    platform: "win32",
+    backgroundIdentity: "HeiGeCodexSkinStudioController",
+    wait: async (options) => {
+      waits.push(options.timeoutMs);
+      return {
+        outcome: "ready",
+        pid: 73001,
+        startedAt: "2026-07-19T00:00:00.000Z",
+      };
+    },
+  });
+  assert.deepEqual(await verifier.verify({
+    revision: 7,
+    transitionNonce: "win-ready-7",
+    handshakeRequest: { notBefore: Date.now() - 1_000 },
+  }), {
+    pid: 73001,
+    startedAt: "2026-07-19T00:00:00.000Z",
+  });
+  assert.deepEqual(waits, [35_000]);
 });
 
 function postControl(control, input) {
@@ -2094,6 +2739,81 @@ test("ephemeral controller observes an externally enabled state, repairs backgro
   ]);
 });
 
+test("ephemeral does not hand off while an enable journal is still pending", async () => {
+  const events = [];
+  let ticks = 0;
+  const result = await runControllerProcess({
+    start: async () => ({
+      action: "idle",
+      mode: "active",
+      persistenceEnabled: false,
+      revision: 1,
+    }),
+    pendingTransition: async () => ({
+      operation: "enable-persistence",
+      stage: "session-committed",
+    }),
+    setPersistence: async (input) => {
+      events.push(["set", input]);
+      return { persistenceEnabled: true, revision: 2 };
+    },
+    tick: async () => {
+      ticks += 1;
+      if (ticks >= 2) {
+        return { action: "unregister", mode: "native", persistenceEnabled: false, revision: 1 };
+      }
+      return {
+        action: "idle",
+        mode: "active",
+        persistenceEnabled: true,
+        revision: 2,
+      };
+    },
+    stop: async () => events.push("stop"),
+  }, {
+    ephemeralRuntime: true,
+    paths: { stateRoot: "/private/state" },
+    wait: async () => {},
+  });
+  assert.equal(result.action, "unregister");
+  assert.deepEqual(events, ["stop"]);
+  assert.equal(ticks, 2);
+});
+
+test("ephemeral keeps the session controller when background handoff fails", async () => {
+  let ticks = 0;
+  const events = [];
+  const result = await runControllerProcess({
+    start: async () => ({
+      action: "inject",
+      mode: "active",
+      persistenceEnabled: true,
+      revision: 9,
+    }),
+    setPersistence: async () => {
+      events.push("set");
+      const error = new Error("后台控制器启动失败，常驻仍为关闭");
+      error.code = "BACKGROUND_START_FAILED";
+      throw error;
+    },
+    tick: async () => {
+      ticks += 1;
+      if (ticks >= 2) {
+        return { action: "unregister", mode: "native", persistenceEnabled: false, revision: 9 };
+      }
+      return { action: "idle", mode: "active", persistenceEnabled: false, revision: 9 };
+    },
+    stop: async () => events.push("stop"),
+  }, {
+    ephemeralRuntime: true,
+    paths: { stateRoot: "/private/state" },
+    wait: async () => {},
+  });
+  assert.equal(result.action, "unregister");
+  assert.deepEqual(events, ["set", "stop"]);
+  assert.equal(ticks, 2);
+});
+
 test("HTTP enable hands the live renderer endpoint to the exact background before the next ephemeral tick", async (t) => {
   const fx = createEphemeralHandoffHarness({ persistenceEnabled: false, revision: 1 });
   t.after(() => fx.close());
@@ -2207,6 +2927,301 @@ test("ephemeral controller lease reuses one exact live singleton and recovers af
   const replacement = await acquireEphemeralControllerLease(paths);
   assert.notEqual(replacement, null);
   assert.equal(await replacement.release(), true);
+});
+
+test("macOS healthy port validation reuses the adjacent process snapshot but still checks lsof", async () => {
+  const identity = {
+    pid: 4242,
+    executablePath: "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT",
+    startedAt: "Fri Jul 17 08:00:00 2026",
+  };
+  let probes = 0;
+  let portChecks = 0;
+  const validate = createControllerPortOwnerValidator({
+    platform: "darwin",
+    port: 9341,
+    probe: async () => {
+      probes += 1;
+      return structuredClone(identity);
+    },
+    validatePortOwnerImpl: async (port, candidate, options) => {
+      portChecks += 1;
+      assert.equal(port, 9341);
+      assert.deepEqual(candidate, identity);
+      assert.deepEqual(options, { platform: "darwin" });
+      return true;
+    },
+  });
+
+  assert.equal(await validate(identity, { reuseCurrentProcessSnapshot: true }), true);
+  assert.equal(probes, 0, "the adjacent process snapshot must avoid one duplicate ps scan");
+  assert.equal(portChecks, 1, "lsof ownership proof must not be skipped");
+
+  assert.equal(await validate(identity), true);
+  assert.equal(probes, 1, "non-health operations must retain their fresh identity probe");
+  assert.equal(portChecks, 2);
+});
+
+test("macOS normal port validation fails closed on process identity drift before lsof", async () => {
+  const identity = {
+    pid: 4242,
+    executablePath: "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT",
+    startedAt: "Fri Jul 17 08:00:00 2026",
+  };
+  let portChecks = 0;
+  const validate = createControllerPortOwnerValidator({
+    platform: "darwin",
+    port: 9341,
+    probe: async () => ({ ...identity, startedAt: "Fri Jul 17 08:00:01 2026" }),
+    validatePortOwnerImpl: async () => {
+      portChecks += 1;
+      return true;
+    },
+  });
+
+  assert.equal(await validate(identity), false);
+  assert.equal(portChecks, 0);
+});
+
+test("Windows controller validation consumes the combined runtime port proof without re-querying", async () => {
+  const identity = {
+    pid: 4242,
+    executablePath: "C:\\Program Files\\Codex\\Codex.exe",
+    startedAt: "2026-07-17T08:00:00.0000000Z",
+  };
+  let proofs = 0;
+  const validate = createControllerPortOwnerValidator({
+    platform: "win32",
+    port: 9341,
+    probe: async () => {
+      throw new Error("an exact combined proof must not trigger another runtime query");
+    },
+    windowsProbe: {
+      consumePortProof(candidate) {
+        proofs += 1;
+        return candidate === identity;
+      },
+    },
+  });
+
+  assert.equal(await validate(identity), true);
+  assert.equal(proofs, 1);
+});
+
+test("Windows trailing runtime proof cannot outlive an explicit discard", async () => {
+  const identity = {
+    pid: 4242,
+    executablePath: "C:\\Program Files\\Codex\\Codex.exe",
+    startedAt: "2026-07-17T08:00:00.0000000Z",
+  };
+  let queries = 0;
+  const probe = createWindowsRuntimeProbe({
+    port: 9341,
+    queryWindowsRuntime: async () => {
+      queries += 1;
+      return {
+        schemaVersion: 1,
+        app: {
+          kind: "Win32",
+          executablePath: identity.executablePath,
+          installPath: "C:\\Program Files\\Codex",
+          productName: "Codex",
+          packageFullName: null,
+          aumid: null,
+          launchTarget: identity.executablePath,
+        },
+        nodePath: "C:\\Program Files\\nodejs\\node.exe",
+        processes: [{
+          pid: identity.pid,
+          parentProcessId: 4,
+          executablePath: identity.executablePath,
+          startedAt: identity.startedAt,
+        }],
+        listeners: [{
+          pid: identity.pid,
+          executablePath: identity.executablePath,
+          processName: "Codex",
+          startedAt: identity.startedAt,
+          localAddress: "127.0.0.1",
+          localPort: 9341,
+        }],
+      };
+    },
+  });
+  const validate = createControllerPortOwnerValidator({
+    platform: "win32",
+    port: 9341,
+    probe,
+    windowsProbe: probe,
+  });
+
+  await probe();
+  probe.discardPortProof();
+  assert.equal(await validate(identity), true);
+  assert.equal(queries, 2, "discarded proof must force a fresh runtime query");
+});
+
+test("Windows native probe returns the unique root when CDP is closed", async () => {
+  const identity = {
+    pid: 5151,
+    executablePath: "C:\\Program Files\\Codex\\Codex.exe",
+    startedAt: "2026-07-19T08:00:00.0000000Z",
+  };
+  const snapshot = {
+    schemaVersion: 1,
+    app: {
+      kind: "Win32",
+      executablePath: identity.executablePath,
+      installPath: "C:\\Program Files\\Codex",
+      productName: "Codex",
+      packageFullName: null,
+      aumid: null,
+      launchTarget: identity.executablePath,
+    },
+    nodePath: "C:\\Program Files\\nodejs\\node.exe",
+    processes: [{
+      pid: identity.pid,
+      parentProcessId: 4,
+      executablePath: identity.executablePath,
+      startedAt: identity.startedAt,
+    }, {
+      pid: 5152,
+      parentProcessId: identity.pid,
+      executablePath: identity.executablePath,
+      startedAt: "2026-07-19T08:00:01.0000000Z",
+    }],
+    listeners: [],
+  };
+  assert.deepEqual(probeWindowsNativeProcessFromSnapshot(snapshot, { port: 9341 }), identity);
+  assert.deepEqual(await probeWindowsNativeProcess({
+    port: 9341,
+    queryWindowsRuntime: async () => snapshot,
+  }), identity);
+});
+
+test("Windows native probe stays idle while the CDP port is already open", async () => {
+  const identity = {
+    pid: 5252,
+    executablePath: "C:\\Program Files\\Codex\\Codex.exe",
+    startedAt: "2026-07-19T08:10:00.0000000Z",
+  };
+  assert.equal(probeWindowsNativeProcessFromSnapshot({
+    schemaVersion: 1,
+    app: {
+      kind: "Win32",
+      executablePath: identity.executablePath,
+      installPath: "C:\\Program Files\\Codex",
+      productName: "Codex",
+      packageFullName: null,
+      aumid: null,
+      launchTarget: identity.executablePath,
+    },
+    nodePath: "C:\\Program Files\\nodejs\\node.exe",
+    processes: [{
+      pid: identity.pid,
+      parentProcessId: 4,
+      executablePath: identity.executablePath,
+      startedAt: identity.startedAt,
+    }],
+    listeners: [{
+      pid: identity.pid,
+      executablePath: identity.executablePath,
+      processName: "Codex",
+      startedAt: identity.startedAt,
+      localAddress: "127.0.0.1",
+      localPort: 9341,
+    }],
+  }, { port: 9341 }), null);
+});
+
+test("Windows restart-into-cdp waits for an attached PowerShell helper and surfaces failures", async () => {
+  const identity = {
+    pid: 6060,
+    executablePath: "C:\\Program Files\\Codex\\Codex.exe",
+    startedAt: "2026-07-19T09:00:00.0000000Z",
+  };
+  const calls = [];
+  const { EventEmitter } = await import("node:events");
+  const result = await spawnWindowsRestartIntoCdp({
+    port: 9341,
+    nativeProcess: identity,
+    powershellPath: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+    scriptPath: "C:\\repo\\scripts\\windows\\lib\\restart-into-cdp.ps1",
+    env: {
+      SystemRoot: "C:\\Windows",
+      HEIGE_WINDOWS_APP_IDENTITY: "token",
+    },
+    spawnImpl: (file, args, options) => {
+      calls.push({ file, args, options });
+      const child = new EventEmitter();
+      child.pid = 7001;
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      queueMicrotask(() => child.emit("exit", 0, null));
+      return child;
+    },
+  });
+  assert.deepEqual(result, { pid: 7001, exitCode: 0 });
+  assert.equal(calls[0].file, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+  assert.deepEqual(calls[0].args, [
+    "-NoLogo",
+    "-NoProfile",
+    "-NonInteractive",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-File",
+    "C:\\repo\\scripts\\windows\\lib\\restart-into-cdp.ps1",
+    "-Port",
+    "9341",
+    "-ExpectedPid",
+    "6060",
+    "-ExpectedExecutablePath",
+    identity.executablePath,
+    "-ExpectedStartedAt",
+    identity.startedAt,
+  ]);
+  assert.equal(calls[0].options.detached, false);
+  assert.equal(calls[0].options.windowsHide, true);
+  assert.deepEqual(calls[0].options.stdio, ["ignore", "pipe", "pipe"]);
+  assert.equal(calls[0].options.env.HEIGE_WINDOWS_APP_IDENTITY, "token");
+
+  await assert.rejects(spawnWindowsRestartIntoCdp({
+    port: 9341,
+    nativeProcess: identity,
+    powershellPath: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+    scriptPath: "C:\\repo\\scripts\\windows\\lib\\restart-into-cdp.ps1",
+    env: { SystemRoot: "C:\\Windows" },
+    spawnImpl: () => {
+      const child = new EventEmitter();
+      child.pid = 1;
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      queueMicrotask(() => child.emit("exit", 0, null));
+      return child;
+    },
+  }), /HEIGE_WINDOWS_APP_IDENTITY/);
+
+  await assert.rejects(spawnWindowsRestartIntoCdp({
+    port: 9341,
+    nativeProcess: identity,
+    powershellPath: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+    scriptPath: "C:\\repo\\scripts\\windows\\lib\\restart-into-cdp.ps1",
+    env: {
+      SystemRoot: "C:\\Windows",
+      HEIGE_WINDOWS_APP_IDENTITY: "token",
+    },
+    spawnImpl: () => {
+      const child = new EventEmitter();
+      child.pid = 7002;
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      queueMicrotask(() => {
+        child.stderr.emit("data", Buffer.from("期望的原生 Codex 进程启动时间已变化"));
+        child.emit("exit", 1, null);
+      });
+      return child;
+    },
+  }), /启动时间已变化/);
 });
 
 test("Windows CDP probe and validation use one exact Get-NetTCPConnection owner, never lsof", async () => {

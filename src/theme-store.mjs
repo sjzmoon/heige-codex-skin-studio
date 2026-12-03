@@ -22,6 +22,15 @@ import { validateImageMetadata } from "./image-metadata.mjs";
 import { parseBoundedJson, readBoundedFile, RESOURCE_LIMITS } from "./resource-limits.mjs";
 import { loadTheme } from "./theme-schema.mjs";
 
+// The state write may have committed even though its durability check failed.
+// Preserve both publication versions until that outcome can be established.
+export class ThemeCommitOutcomeUnknownError extends Error {
+  constructor(cause) {
+    super("theme state commit outcome is unknown; published and previous files were retained", { cause });
+    this.code = "THEME_COMMIT_OUTCOME_UNKNOWN";
+  }
+}
+
 const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp"]);
 // 单张源图上限：base64 后要内联进一条 CDP Runtime.evaluate，过大易触发 5 秒命令超时
 const MAX_SOURCE_IMAGE_BYTES = RESOURCE_LIMITS.assetBytes;
@@ -152,34 +161,45 @@ function slugify(value) {
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
-    .slice(0, 40);
+    .slice(0, 40)
+    .replace(/-+$/, "");
   return slug || "custom-skin";
 }
 
-export async function createSingleImageTheme({ imagePath, name, storeRoot, colors = {}, hooks = {} }) {
+export async function createSingleImageThemeFromBytes({
+  bytes,
+  extension,
+  name,
+  storeRoot,
+  colors = {},
+  hooks = {},
+  commit = async () => {},
+}) {
+  if (typeof commit !== "function") throw new TypeError("commit must be a function");
   name = validThemeName(name);
-  const extension = extname(imagePath).toLowerCase();
-  if (!IMAGE_EXTENSIONS.has(extension)) {
+  const normalizedExtension = typeof extension === "string" && extension.startsWith(".")
+    ? extension.toLowerCase()
+    : typeof extension === "string"
+      ? `.${extension.toLowerCase()}`
+      : "";
+  if (!IMAGE_EXTENSIONS.has(normalizedExtension)) {
     throw new Error("素材必须是 PNG、JPG、JPEG 或 WebP 图片");
   }
-  let sourceBytes;
-  try {
-    ({ bytes: sourceBytes } = await readBoundedFile(imagePath, {
-      maxBytes: MAX_SOURCE_IMAGE_BYTES,
-      label: "素材图片",
-    }));
-  } catch (error) {
-    if (/8388608|超过/.test(error?.message ?? "")) {
-      throw new Error("素材图片过大（上限 8MB），请先压缩后再做主题，否则注入会超时");
-    }
-    throw error;
+  if (!Buffer.isBuffer(bytes)) {
+    throw new TypeError("素材图片必须是 Buffer");
   }
-  validateImageMetadata(sourceBytes, { expectedMime: IMAGE_MIME.get(extension) });
+  if (bytes.byteLength < 1) {
+    throw new Error("素材图片为空");
+  }
+  if (bytes.byteLength > MAX_SOURCE_IMAGE_BYTES) {
+    throw new Error("素材图片过大（上限 8MB），请先压缩后再做主题，否则注入会超时");
+  }
+  validateImageMetadata(bytes, { expectedMime: IMAGE_MIME.get(normalizedExtension) });
 
   const digest = createHash("sha256")
     .update(name, "utf8")
     .update("\0")
-    .update(sourceBytes)
+    .update(bytes)
     .digest("hex")
     .slice(0, 16);
   const id = `${slugify(name)}-${digest}`;
@@ -188,7 +208,7 @@ export async function createSingleImageTheme({ imagePath, name, storeRoot, color
   const transactionId = randomUUID();
   const temporary = join(storeRoot, `.${id}.tmp-${transactionId}`);
   const retired = join(storeRoot, `.${id}.retired-${transactionId}`);
-  const hero = `hero${extension}`;
+  const hero = `hero${normalizedExtension}`;
   const manifest = {
     schemaVersion: 1,
     id,
@@ -207,7 +227,7 @@ export async function createSingleImageTheme({ imagePath, name, storeRoot, color
   let existingRetired = false;
   let published = false;
   try {
-    await writeExclusive(join(temporary, hero), sourceBytes, 0o600);
+    await writeExclusive(join(temporary, hero), bytes, 0o600);
     await writeExclusive(
       join(temporary, "theme.json"),
       Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, "utf8"),
@@ -218,7 +238,7 @@ export async function createSingleImageTheme({ imagePath, name, storeRoot, color
     if (
       staged.manifest.id !== id
       || staged.manifest.name !== name
-      || !staged.assetBuffers.hero.equals(sourceBytes)
+      || !staged.assetBuffers.hero.equals(bytes)
     ) throw new Error("暂存主题与已验证输入不一致");
     const existing = await destinationState(destination, id);
     await invokeHook(hooks, "beforePublish", { destination, temporary, retired, existing });
@@ -236,9 +256,12 @@ export async function createSingleImageTheme({ imagePath, name, storeRoot, color
     if (
       installed.manifest.id !== id
       || installed.manifest.name !== name
-      || !installed.assetBuffers.hero.equals(sourceBytes)
+      || !installed.assetBuffers.hero.equals(bytes)
     ) throw new Error("发布后的主题与已验证输入不一致");
+    // Keep the previous directory until the caller commits authoritative state.
+    await commit({ id, path: destination, manifest });
   } catch (error) {
+    if (error instanceof ThemeCommitOutcomeUnknownError) throw error;
     const rollbackErrors = [];
     const failed = join(storeRoot, `.${id}.failed-${transactionId}`);
     if (published) {
@@ -256,10 +279,135 @@ export async function createSingleImageTheme({ imagePath, name, storeRoot, color
     throw error;
   }
   if (existingRetired) {
-    await rm(retired, { recursive: true });
-    await syncDirectory(storeRoot);
+    // State has committed. A cleanup failure must never roll it back or report
+    // publication failure; a hidden retired directory is safe to retain.
+    await rm(retired, { recursive: true }).catch(() => {});
+    await syncDirectory(storeRoot).catch(() => {});
   }
   return { id, path: destination, manifest };
+}
+
+export async function createSingleImageTheme({ imagePath, name, storeRoot, colors = {}, hooks = {} }) {
+  const extension = extname(imagePath).toLowerCase();
+  if (!IMAGE_EXTENSIONS.has(extension)) {
+    throw new Error("素材必须是 PNG、JPG、JPEG 或 WebP 图片");
+  }
+  let sourceBytes;
+  try {
+    ({ bytes: sourceBytes } = await readBoundedFile(imagePath, {
+      maxBytes: MAX_SOURCE_IMAGE_BYTES,
+      label: "素材图片",
+    }));
+  } catch (error) {
+    if (/8388608|超过/.test(error?.message ?? "")) {
+      throw new Error("素材图片过大（上限 8MB），请先压缩后再做主题，否则注入会超时");
+    }
+    throw error;
+  }
+  return createSingleImageThemeFromBytes({
+    bytes: sourceBytes,
+    extension,
+    name,
+    storeRoot,
+    colors,
+    hooks,
+  });
+}
+
+/**
+ * 仅删除 userThemesRoot 下已归属的用户主题目录；不碰内置 themes/。
+ */
+export async function removeUserTheme({ storeRoot, id, commit = async () => {} }) {
+  if (typeof commit !== "function") throw new TypeError("commit must be a function");
+  if (
+    typeof id !== "string" ||
+    id.length === 0 ||
+    id.includes("\0") ||
+    id.includes("/") ||
+    id.includes("\\") ||
+    id.includes("..")
+  ) {
+    throw new TypeError("theme id is invalid");
+  }
+  storeRoot = await requireSafeStoreRoot(storeRoot);
+  const destination = join(storeRoot, id);
+  const existing = await destinationState(destination, id);
+  if (existing === null) {
+    throw new Error(`找不到主题：${id}`);
+  }
+  const retired = join(storeRoot, `.${id}.deleted-${randomUUID()}`);
+  await rename(destination, retired);
+  try {
+    await syncDirectory(storeRoot);
+    await commit();
+  } catch (error) {
+    try {
+      await rename(retired, destination);
+      await syncDirectory(storeRoot);
+    } catch (rollbackError) {
+      throw new AggregateError([error, rollbackError], "theme deletion rollback failed");
+    }
+    throw error;
+  }
+  // The authoritative state no longer references this directory. Cleanup is
+  // best effort and cannot turn a committed deletion into a reported failure.
+  await rm(retired, { recursive: true, force: false }).catch(() => {});
+  await syncDirectory(storeRoot).catch(() => {});
+  return { id, removed: true };
+}
+
+/**
+ * 按主题 ID 安全定位并只加载目标主题，不扫描/加载其余主题资源。
+ * 用于主题保存临界路径的安装校验；菜单注入仍应使用完整 themeBundle。
+ */
+export async function resolveAndLoadTheme({ roots, id }) {
+  if (
+    typeof id !== "string" ||
+    id.length === 0 ||
+    id.includes("\0") ||
+    id.includes("/") ||
+    id.includes("\\") ||
+    id.includes("..")
+  ) {
+    throw new TypeError("theme id is invalid");
+  }
+  if (!Array.isArray(roots) || roots.length === 0) {
+    throw new TypeError("theme roots are required");
+  }
+  const failures = [];
+  for (const root of roots) {
+    if (
+      typeof root !== "string" ||
+      !isAbsolute(root) ||
+      resolve(root) !== root ||
+      root.includes("\0")
+    ) {
+      throw new TypeError("theme root must be a canonical absolute path");
+    }
+    const candidate = join(root, id);
+    let loaded;
+    try {
+      loaded = await loadTheme(candidate);
+    } catch (error) {
+      if (error?.code === "ENOENT") continue;
+      failures.push(error);
+      continue;
+    }
+    if (loaded.manifest.id !== id) {
+      throw new Error(`theme directory identity mismatch: expected ${id}`);
+    }
+    return {
+      loadedTheme: loaded,
+      selected: {
+        ...loaded.manifest,
+        path: loaded.root,
+      },
+    };
+  }
+  if (failures.length > 0) {
+    throw new AggregateError(failures, `找不到有效主题：${id}`);
+  }
+  throw new Error(`找不到主题：${id}`);
 }
 
 export async function listThemes({ roots }) {
@@ -273,7 +421,7 @@ export async function listThemes({ roots }) {
       throw error;
     }
     for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
+      if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
       try {
         const { bytes } = await readBoundedFile(join(root, entry.name, "theme.json"), {
           maxBytes: RESOURCE_LIMITS.manifestBytes,

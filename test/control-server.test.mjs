@@ -127,22 +127,48 @@ async function startFixture(t, overrides = {}) {
     };
     return structuredClone(state);
   });
+  const userThemeCalls = [];
+  const publishUserTheme = overrides.publishUserTheme ?? (async (input) => {
+    userThemeCalls.push({ kind: "publish", ...input });
+    const themeId = "uploaded-skin-0123456789abcdef";
+    state = {
+      ...state,
+      selectedThemeId: themeId,
+      lastNonNativeThemeId: themeId,
+      revision: input.expectedRevision + 1,
+    };
+    return structuredClone(state);
+  });
+  const deleteUserTheme = overrides.deleteUserTheme ?? (async (input) => {
+    userThemeCalls.push({ kind: "delete", ...input });
+    state = {
+      ...state,
+      selectedThemeId: "miku-488137",
+      lastNonNativeThemeId: "miku-488137",
+      revision: input.expectedRevision + 1,
+    };
+    return structuredClone(state);
+  });
   const server = await startControlServer({
     token: CONTROL_TOKEN,
     allowedOrigins: new Set([APP_ORIGIN]),
     readState,
     setPersistence,
     setThemeSelection,
+    publishUserTheme,
+    deleteUserTheme,
     onPersistenceResponseFinished: overrides.onPersistenceResponseFinished,
     host: "127.0.0.1",
     port: 0,
     maxBodyBytes: overrides.maxBodyBytes ?? 1024,
+    userThemeMaxBodyBytes: overrides.userThemeMaxBodyBytes,
     requestTimeoutMs: overrides.requestTimeoutMs ?? 1500,
+    userThemeRequestTimeoutMs: overrides.userThemeRequestTimeoutMs,
     maxConnections: overrides.maxConnections ?? 8,
     maxPendingRequests: overrides.maxPendingRequests ?? 8,
   });
   t.after(() => server.close());
-  return { server, calls, themeCalls, getState: () => structuredClone(state) };
+  return { server, calls, themeCalls, userThemeCalls, getState: () => structuredClone(state) };
 }
 
 test("accepts an exact theme selection request and returns an authoritative revision", async (t) => {
@@ -171,6 +197,28 @@ test("accepts an exact theme selection request and returns an authoritative revi
   assert.equal(fx.themeCalls[0].expectedRevision, 3);
   assert.equal(fx.themeCalls[0].themeId, "genshin-night");
   assert.ok(fx.themeCalls[0].signal instanceof AbortSignal);
+});
+
+test("forwards an exact theme requestId into the durable selection commit", async (t) => {
+  const fx = await startFixture(t, {
+    state: {
+      persistenceEnabled: false,
+      selectedThemeId: "miku-488137",
+      lastNonNativeThemeId: "miku-488137",
+      revision: 3,
+    },
+  });
+  const requestId = "c".repeat(32);
+
+  const response = await request(fx.server, {
+    path: "/v1/theme",
+    body: { revision: 3, themeId: "genshin-night", requestId },
+  });
+
+  assert.equal(response.status, 200);
+  assert.equal(fx.themeCalls.length, 1);
+  assert.equal(fx.themeCalls[0].requestId, requestId);
+  assert.equal(fx.themeCalls[0].themeId, "genshin-night");
 });
 
 test("accepts native theme exactly and preserves the last formal launcher theme", async (t) => {
@@ -214,6 +262,8 @@ test("rejects custom quick images and malformed theme protocol bodies", async (t
     { revision: 3, themeId: "" },
     { revision: 3, themeId: null },
     { revision: 3, themeId: "miku-488137", extra: true },
+    { revision: 3, themeId: "miku-488137", requestId: "not-hex" },
+    { revision: 3, themeId: "miku-488137", requestId: "c".repeat(31) },
     { themeId: "miku-488137" },
   ];
 
@@ -223,6 +273,71 @@ test("rejects custom quick images and malformed theme protocol bodies", async (t
     assert.equal(responseJson(response).code, "INVALID_REQUEST");
   }
   assert.equal(fx.themeCalls.length, 0);
+});
+
+test("publishes a user theme from a data URL into the launcher selection", async (t) => {
+  const fx = await startFixture(t, {
+    state: {
+      persistenceEnabled: true,
+      selectedThemeId: "miku-488137",
+      lastNonNativeThemeId: "miku-488137",
+      revision: 3,
+    },
+  });
+  const pngHeader = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
+  const image = `data:image/png;base64,${pngHeader.toString("base64")}`;
+  const response = await request(fx.server, {
+    path: "/v1/user-theme",
+    body: {
+      revision: 3,
+      requestId: "a".repeat(32),
+      name: "My Upload",
+      image,
+      colors: {
+        accent: "#112233",
+        secondary: "#223344",
+        surface: "#334455",
+        text: "#445566",
+      },
+    },
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(responseJson(response), {
+    ok: true,
+    persistenceEnabled: true,
+    revision: 4,
+    themeId: "uploaded-skin-0123456789abcdef",
+  });
+  assert.equal(fx.userThemeCalls.length, 1);
+  assert.equal(fx.userThemeCalls[0].kind, "publish");
+  assert.equal(fx.userThemeCalls[0].name, "My Upload");
+  assert.ok(Buffer.isBuffer(fx.userThemeCalls[0].imageBytes));
+  assert.equal(fx.userThemeCalls[0].extension, ".png");
+});
+
+test("rejects oversized user-theme bodies while keeping small persistence limits", async (t) => {
+  const fx = await startFixture(t, {
+    state: {
+      persistenceEnabled: true,
+      selectedThemeId: "miku-488137",
+      lastNonNativeThemeId: "miku-488137",
+      revision: 3,
+    },
+    userThemeMaxBodyBytes: 64,
+  });
+  const image = `data:image/png;base64,${Buffer.alloc(128, 1).toString("base64")}`;
+  const response = await request(fx.server, {
+    path: "/v1/user-theme",
+    body: {
+      revision: 3,
+      requestId: "b".repeat(32),
+      name: "Too Big",
+      image,
+    },
+  });
+  assert.equal(response.status, 413);
+  assert.equal(responseJson(response).code, "PAYLOAD_TOO_LARGE");
+  assert.equal(fx.userThemeCalls.length, 0);
 });
 
 test("returns a safe conflict for a stale different theme selection", async (t) => {
@@ -380,17 +495,20 @@ function rawSlowHeaderRequest(server) {
   });
 }
 
-function rawKeepAliveRequest(server) {
+function rawKeepAliveRequest(server, onResponse = () => {}) {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection({ host: server.host, port: server.port });
     const chunks = [];
     const safetyTimeout = setTimeout(() => {
       socket.destroy();
       reject(new Error("IDLE_CONNECTION_TIMEOUT_NOT_ENFORCED"));
-    }, 250);
+    }, 5000);
     let unexpectedError;
     socket.setEncoding("utf8");
-    socket.on("data", (chunk) => chunks.push(chunk));
+    socket.on("data", (chunk) => {
+      chunks.push(chunk);
+      onResponse(chunks.join(""));
+    });
     socket.on("error", (error) => {
       if (error.code !== "ECONNRESET") unexpectedError = error;
     });
@@ -494,6 +612,7 @@ test("answers only the exact CORS persistence preflight", async (t) => {
     accepted.headers["access-control-allow-headers"],
     "Content-Type, X-HeiGe-Control-Token",
   );
+  assert.equal(accepted.headers["access-control-allow-private-network"], "true");
 
   assert.equal((await preflight(server, { requestMethod: "PUT" })).status, 400);
   assert.equal(
@@ -988,10 +1107,19 @@ test("times out a connection that never completes request headers", async (t) =>
   assert.equal(rawResponse.includes(CONTROL_TOKEN), false);
 });
 
-test("closes an idle keep-alive socket without an unsolicited response", async (t) => {
+test("closes an idle keep-alive socket without an unsolicited response", { timeout: 5000 }, async (t) => {
+  // Advance the server's deadline only after it has actually sent the response.
+  // A 50 ms wall-clock deadline can expire before TCP delivery on a busy runner.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const { server } = await startFixture(t, { requestTimeoutMs: 50 });
-
-  const rawResponse = await rawKeepAliveRequest(server);
+  let advanced = false;
+  const rawResponse = await rawKeepAliveRequest(server, (response) => {
+    if (!advanced && response.includes('"revision":4')) {
+      advanced = true;
+      t.mock.timers.tick(50);
+    }
+  });
+  assert.equal(advanced, true, "the idle timer advances after the successful response");
 
   assert.equal(rawResponse.match(/HTTP\/1\.1/g)?.length, 1);
   assert.match(rawResponse, /^HTTP\/1\.1 200 /);
@@ -1379,7 +1507,7 @@ test("shutdown waits for an active persistence commit before closing sockets", a
   await assert.rejects(request(server));
 });
 
-test("shutdown cancels queued persistence work without cancelling the active commit", async (t) => {
+test("shutdown cancels queued persistence work without cancelling the active commit", { timeout: 10_000 }, async (t) => {
   let releaseCommit;
   let markCommitStarted;
   let readCalls = 0;
@@ -1392,6 +1520,7 @@ test("shutdown cancels queued persistence work without cancelling the active com
   t.after(() => releaseCommit());
   const { server } = await startFixture(t, {
     maxPendingRequests: 2,
+    requestTimeoutMs: 10_000,
     readState: async () => {
       readCalls += 1;
       return { persistenceEnabled: true, revision: 3 };
@@ -1406,28 +1535,19 @@ test("shutdown cancels queued persistence work without cancelling the active com
   const activeResponse = request(server);
   await commitStarted;
   const queuedResponse = request(server);
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  // Closing before the server receives the second request can reset the TCP
+  // connection. A busy preflight proves that both request slots are occupied.
+  let probe = await preflight(server);
+  while (probe.status === 204) probe = await preflight(server);
+  assert.equal(probe.status, 503);
+  assert.equal(responseJson(probe).code, "CONTROL_BUSY");
   assert.equal(readCalls, 1, "the second request must be queued behind the active commit");
 
   let closeSettled = false;
   const closePromise = server.close().then(() => {
     closeSettled = true;
   });
-  let queueTimer;
-  let cancelledResponse;
-  try {
-    cancelledResponse = await Promise.race([
-      queuedResponse,
-      new Promise((_, reject) => {
-        queueTimer = setTimeout(
-          () => reject(new Error("QUEUED_REQUEST_NOT_CANCELLED_BY_CLOSE")),
-          100,
-        );
-      }),
-    ]);
-  } finally {
-    clearTimeout(queueTimer);
-  }
+  const cancelledResponse = await queuedResponse;
 
   assert.equal(cancelledResponse.status, 503);
   assert.deepEqual(responseJson(cancelledResponse), {

@@ -101,6 +101,8 @@ function fixture(overrides = {}) {
   const calls = {
     lease: [],
     leaseContext: [],
+    probe: [],
+    validatePort: [],
     server: [],
     close: 0,
     launch: [],
@@ -118,6 +120,9 @@ function fixture(overrides = {}) {
     backgroundSequence: [],
     probeNative: [],
     restart: [],
+    updateCheck: [],
+    updateDelivery: [],
+    themeDelivery: [],
   };
   let nonceIndex = 0;
   let journalWriteCount = 0;
@@ -193,7 +198,10 @@ function fixture(overrides = {}) {
       transition = null;
       return { state: clone(state), session: clone(session), recovered: true };
     },
-    probeCurrentProcess: async () => clone(processIdentity),
+    probeCurrentProcess: async () => {
+      calls.probe.push(true);
+      return clone(processIdentity);
+    },
     ...(Object.hasOwn(overrides, "nativeProcess")
       ? {
         probeNativeProcess: async () => {
@@ -212,7 +220,11 @@ function fixture(overrides = {}) {
           return { queued: true };
         },
       }),
-    validatePortOwner: async (candidate) => {
+    validatePortOwner: async (candidate, options) => {
+      calls.validatePort.push({
+        candidate: clone(candidate),
+        options: clone(options),
+      });
       if (overrides.wrongPortOwner) return false;
       return candidate !== null;
     },
@@ -316,6 +328,28 @@ function fixture(overrides = {}) {
       },
     },
     launcherName: "HeiGe 皮肤启动器",
+    currentVersion: "5.2.2",
+    checkForUpdate: async () => {
+      calls.updateCheck.push(true);
+      if (overrides.updateCheckFailure) throw new Error("github unavailable");
+      return clone(overrides.updateResult ?? {
+        status: "latest",
+        currentVersion: "5.2.2",
+        latestVersion: "5.2.2",
+        releaseUrl:
+          "https://github.com/HeiGeAi/heige-codex-skin-studio/releases/tag/v5.2.2",
+      });
+    },
+    deliverUpdateCheckResult: async (input) => {
+      calls.updateDelivery.push(clone(input));
+      if (overrides.updateDeliveryFailure) throw new Error("renderer disappeared");
+      return { delivered: 1 };
+    },
+    deliverThemeSelectionResult: async (input) => {
+      calls.themeDelivery.push(clone(input));
+      if (overrides.themeDeliveryFailure) throw new Error("renderer disappeared");
+      return { delivered: 1 };
+    },
   };
 
   return {
@@ -425,6 +459,82 @@ test("a healthy native renderer is not repeatedly repaired", async () => {
   assert.equal(result.action, "idle");
   assert.equal(result.mode, "native");
   assert.equal(fx.calls.inject.length, 1);
+});
+
+test("a stable healthy tick never acquires the durable operation lease", async () => {
+  const fx = fixture();
+  const controller = createSkinController(fx.deps);
+  await controller.start();
+  fx.calls.lease.length = 0;
+  fx.calls.leaseContext.length = 0;
+  fx.calls.probe.length = 0;
+  fx.calls.validatePort.length = 0;
+  fx.calls.inspect.length = 0;
+
+  const current = await controller.tick();
+
+  assert.equal(current.action, "idle");
+  assert.deepEqual(fx.calls.lease, []);
+  assert.deepEqual(fx.calls.leaseContext, []);
+  assert.equal(fx.calls.probe.length, 2, "the stable snapshot must retain its before/after race check");
+  assert.deepEqual(fx.calls.validatePort, [{
+    candidate: CURRENT_PROCESS,
+    options: { reuseCurrentProcessSnapshot: true },
+  }]);
+  assert.equal(fx.calls.inspect.length, 1, "one healthy tick must scan the renderer only once");
+  assert.equal(
+    fx.calls.inspect[0].purpose,
+    "renderer-control-request",
+    "the combined health scan must still expose queued renderer requests",
+  );
+});
+
+test("a retained session also stays on the one-scan lease-free healthy path", async () => {
+  const fx = fixture({
+    state: { persistenceEnabled: false },
+    session: activeSession({ keepUntilProcessExit: true }),
+    backgroundRegistered: false,
+  });
+  const controller = createSkinController(fx.deps);
+  await controller.start();
+  fx.calls.lease.length = 0;
+  fx.calls.inspect.length = 0;
+
+  const current = await controller.tick();
+
+  assert.equal(current.action, "idle");
+  assert.equal(current.persistenceEnabled, false);
+  assert.deepEqual(fx.calls.lease, []);
+  assert.equal(fx.calls.inspect.length, 1);
+});
+
+test("a healthy tick discards unused trailing port proof", async () => {
+  let discarded = 0;
+  const fx = fixture();
+  fx.deps.discardPortProof = () => {
+    discarded += 1;
+  };
+  const controller = createSkinController(fx.deps);
+  await controller.start();
+  discarded = 0;
+
+  const current = await controller.tick();
+
+  assert.equal(current.action, "idle");
+  assert.equal(discarded, 1);
+});
+
+test("an unhealthy fast snapshot falls back to the leased repair path", async () => {
+  const fx = fixture();
+  const controller = createSkinController(fx.deps);
+  await controller.start();
+  fx.calls.lease.length = 0;
+  fx.setHealth({ healthy: false });
+
+  const current = await controller.tick();
+
+  assert.equal(current.action, "repair");
+  assert.deepEqual(fx.calls.lease, ["controller:tick"]);
 });
 
 test("turning persistence off keeps only the verified current process", async () => {
@@ -734,6 +844,85 @@ function rendererRequestHealth(request, overrides = {}) {
   };
 }
 
+test("a manual update request checks once and replies without state mutation or reinjection", async () => {
+  const fx = fixture();
+  const controller = createSkinController(fx.deps);
+  await controller.start();
+  const injectsBefore = fx.calls.inject.length;
+  const leasesBefore = fx.calls.lease.length;
+  fx.setHealth(rendererRequestHealth({
+    schemaVersion: 1,
+    requestId: "7".repeat(32),
+    action: "check-update",
+    capability: CONTROL_TOKEN,
+    generation: "a".repeat(32),
+  }));
+
+  const result = await controller.tick();
+
+  assert.equal(result.action, "idle");
+  assert.equal(result.revision, 1);
+  assert.equal(fx.calls.updateCheck.length, 1);
+  assert.deepEqual(fx.calls.updateDelivery, [{
+    generation: "a".repeat(32),
+    requestId: "7".repeat(32),
+    result: {
+      status: "latest",
+      currentVersion: "5.2.2",
+      latestVersion: "5.2.2",
+      releaseUrl:
+        "https://github.com/HeiGeAi/heige-codex-skin-studio/releases/tag/v5.2.2",
+    },
+  }]);
+  assert.equal(fx.calls.inject.length, injectsBefore);
+  assert.equal(fx.calls.lease.length, leasesBefore);
+  assert.equal(fx.state.revision, 1);
+});
+
+test("a failed update check returns a safe retry result to the same generation", async () => {
+  const fx = fixture({ updateCheckFailure: true });
+  const controller = createSkinController(fx.deps);
+  await controller.start();
+  fx.setHealth(rendererRequestHealth({
+    schemaVersion: 1,
+    requestId: "6".repeat(32),
+    action: "check-update",
+    capability: CONTROL_TOKEN,
+    generation: "a".repeat(32),
+  }));
+
+  const result = await controller.tick();
+
+  assert.equal(result.action, "idle");
+  assert.deepEqual(fx.calls.updateDelivery, [{
+    generation: "a".repeat(32),
+    requestId: "6".repeat(32),
+    result: {
+      status: "error",
+      currentVersion: "5.2.2",
+    },
+  }]);
+});
+
+test("an update request with a foreign generation is ignored before networking", async () => {
+  const fx = fixture();
+  const controller = createSkinController(fx.deps);
+  await controller.start();
+  fx.setHealth(rendererRequestHealth({
+    schemaVersion: 1,
+    requestId: "5".repeat(32),
+    action: "check-update",
+    capability: CONTROL_TOKEN,
+    generation: "b".repeat(32),
+  }));
+
+  const result = await controller.tick();
+
+  assert.equal(result.action, "idle");
+  assert.equal(fx.calls.updateCheck.length, 0);
+  assert.equal(fx.calls.updateDelivery.length, 0);
+});
+
 test("a polled menu request disables persistence and reinjects the current session ACK", async () => {
   const fx = fixture({ backgroundProcess: true });
   const controller = createSkinController(fx.deps);
@@ -854,6 +1043,207 @@ test("a polled menu theme request commits and reinjects the authoritative select
   assert.equal(fx.state.lastNonNativeThemeId, selected);
   assert.equal(fx.calls.inject.at(-1).themeId, selected);
   assert.equal(fx.calls.inject.at(-1).preferStored, false);
+  assert.deepEqual(fx.calls.themeDelivery, [{
+    requestId: "d".repeat(32),
+    themeId: selected,
+    revision: 2,
+    persistenceEnabled: true,
+  }]);
+});
+
+test("delete-user-theme is drained even when session theme lags the launcher state", async () => {
+  const userThemeId = "my-lake-0123456789abcdef";
+  const fx = fixture({
+    state: {
+      selectedThemeId: "genshin-night",
+      lastNonNativeThemeId: "genshin-night",
+    },
+    session: activeSession({
+      activeThemeId: DEFAULT_THEME_ID,
+      keepUntilProcessExit: true,
+    }),
+    validateThemeSelection: async (themeId) => (
+      themeId === "genshin-night" ||
+      themeId === DEFAULT_THEME_ID ||
+      themeId === userThemeId
+    ),
+  });
+  const removed = [];
+  fx.deps.removeUserTheme = async ({ id }) => {
+    removed.push(id);
+  };
+  const controller = createSkinController(fx.deps);
+  await controller.start();
+  fx.setHealth(rendererRequestHealth({
+    schemaVersion: 1,
+    requestId: "f".repeat(32),
+    action: "delete-user-theme",
+    capability: CONTROL_TOKEN,
+    expectedRevision: 1,
+    themeId: userThemeId,
+  }, {
+    themeId: "genshin-night",
+    revision: 1,
+  }));
+
+  const result = await controller.tick();
+
+  assert.deepEqual(removed, [userThemeId]);
+  assert.deepEqual(fx.calls.themeDelivery, [{
+    requestId: "f".repeat(32),
+    themeId: "genshin-night",
+    revision: 1,
+    persistenceEnabled: true,
+  }]);
+  assert.equal(result.interactive, true);
+});
+
+test("set-theme is drained even when an enable journal is still pending", async () => {
+  const selected = "genshin-night";
+  const fx = fixture({
+    validateThemeSelection: async (themeId) => themeId === selected || themeId === DEFAULT_THEME_ID,
+  });
+  const controller = createSkinController(fx.deps);
+  await controller.start();
+  await fx.deps.writeJournal({
+    schemaVersion: 1,
+    operation: "enable-persistence",
+    expectedRevision: 1,
+    process: clone(CURRENT_PROCESS),
+    desiredPersistenceEnabled: true,
+    nonce: "pending-enable-theme-drain",
+    stage: "session-committed",
+  });
+  fx.setHealth(rendererRequestHealth({
+    schemaVersion: 1,
+    requestId: "e".repeat(32),
+    action: "set-theme",
+    capability: CONTROL_TOKEN,
+    expectedRevision: 1,
+    themeId: selected,
+  }));
+
+  const result = await controller.tick();
+
+  assert.equal(fx.state.selectedThemeId, selected);
+  assert.deepEqual(fx.calls.themeDelivery, [{
+    requestId: "e".repeat(32),
+    themeId: selected,
+    revision: 2,
+    persistenceEnabled: true,
+  }]);
+  assert.equal(result.interactive, true);
+});
+
+test("serializes overlapping controller lease operations before theme selection", async () => {
+  const selected = "genshin-night";
+  const fx = fixture({
+    validateThemeSelection: async (themeId) => themeId === selected,
+  });
+  let activeOperation = null;
+  fx.deps.withLease = async (operation, action) => {
+    if (activeOperation !== null) {
+      const error = new Error(`operation ${activeOperation} is held`);
+      error.code = "LOCK_HELD";
+      throw error;
+    }
+    activeOperation = operation;
+    try {
+      return await action(Object.freeze({ operation }));
+    } finally {
+      activeOperation = null;
+    }
+  };
+  let releaseRemove;
+  let markRemoveStarted;
+  const removeStarted = new Promise((resolve) => { markRemoveStarted = resolve; });
+  const removeGate = new Promise((resolve) => { releaseRemove = resolve; });
+  fx.deps.removeSkin = async () => {
+    markRemoveStarted();
+    await removeGate;
+    return { removed: 1 };
+  };
+  const controller = createSkinController(fx.deps);
+
+  const pause = controller.pause();
+  await removeStarted;
+  const themeOutcome = controller.setThemeSelection({
+    expectedRevision: 1,
+    themeId: selected,
+  }).then(
+    (value) => ({ value }),
+    (error) => ({ error }),
+  );
+  const settledBeforeRelease = await Promise.race([
+    themeOutcome.then(() => true),
+    new Promise((resolve) => setImmediate(() => resolve(false))),
+  ]);
+  releaseRemove();
+  await pause;
+  const outcome = await themeOutcome;
+
+  assert.equal(settledBeforeRelease, false);
+  assert.equal(outcome.error, undefined);
+  assert.deepEqual(outcome.value, {
+    persistenceEnabled: true,
+    revision: 2,
+    selectedThemeId: selected,
+    lastNonNativeThemeId: selected,
+  });
+  assert.equal(fx.state.selectedThemeId, selected);
+});
+
+test("retries bounded live lock contention before theme selection", async () => {
+  const selected = "genshin-night";
+  const fx = fixture({
+    validateThemeSelection: async (themeId) => themeId === selected,
+  });
+  let attempts = 0;
+  fx.deps.withLease = async (operation, action) => {
+    attempts += 1;
+    if (attempts < 3) {
+      const error = new Error("another trusted process is finishing");
+      error.code = "LOCK_HELD";
+      throw error;
+    }
+    return action(Object.freeze({ operation }));
+  };
+
+  const changed = await createSkinController(fx.deps).setThemeSelection({
+    expectedRevision: 1,
+    themeId: selected,
+  });
+
+  assert.equal(attempts, 3);
+  assert.deepEqual(changed, {
+    persistenceEnabled: true,
+    revision: 2,
+    selectedThemeId: selected,
+    lastNonNativeThemeId: selected,
+  });
+});
+
+test("does not retry non-contention lease failures during theme selection", async () => {
+  const selected = "genshin-night";
+  const fx = fixture({
+    validateThemeSelection: async (themeId) => themeId === selected,
+  });
+  let attempts = 0;
+  const failure = new Error("lock chain is corrupt");
+  failure.code = "LOCK_CHAIN_CORRUPT";
+  fx.deps.withLease = async () => {
+    attempts += 1;
+    throw failure;
+  };
+
+  await assert.rejects(
+    createSkinController(fx.deps).setThemeSelection({
+      expectedRevision: 1,
+      themeId: selected,
+    }),
+    (error) => error === failure,
+  );
+  assert.equal(attempts, 1);
 });
 
 test("an idempotent polled theme request replaces a local quick image with the formal selection", async () => {
@@ -999,6 +1389,61 @@ test("a divergent formal renderer is repaired from authoritative state without a
   assert.equal(fx.calls.inject.at(-1).control.revision, 1);
 });
 
+test("a theme transition pending renderer is not repaired for revision lag", async () => {
+  const fx = fixture();
+  const controller = createSkinController(fx.deps);
+  await controller.start();
+  const injectBefore = fx.calls.inject.length;
+  const pending = rendererStatus({
+    themeId: "genshin-night",
+    revision: 1,
+    themeTransitionPending: true,
+  });
+  fx.setHealth({
+    statuses: [pending],
+    failed: [],
+    results: {
+      succeeded: [{ id: "main", value: pending }],
+      failed: [],
+      skipped: [],
+    },
+  });
+
+  const result = await controller.tick();
+
+  assert.equal(result.action, "idle");
+  assert.equal(fx.calls.inject.length, injectBefore);
+  assert.equal(fx.state.selectedThemeId, DEFAULT_THEME_ID);
+  assert.equal(fx.state.revision, 1);
+});
+
+test("a revision-lagging renderer without a theme transition is still repaired", async () => {
+  const fx = fixture({
+    state: { revision: 8 },
+  });
+  const controller = createSkinController(fx.deps);
+  await controller.start();
+  const lagging = rendererStatus({
+    themeId: DEFAULT_THEME_ID,
+    revision: 7,
+  });
+  fx.setHealth({
+    statuses: [lagging],
+    failed: [],
+    results: {
+      succeeded: [{ id: "main", value: lagging }],
+      failed: [],
+      skipped: [],
+    },
+  });
+
+  const result = await controller.tick();
+
+  assert.equal(result.action, "repair");
+  assert.equal(fx.calls.inject.at(-1).themeId, DEFAULT_THEME_ID);
+  assert.equal(fx.calls.inject.at(-1).control.revision, 8);
+});
+
 test("a divergent native renderer is repaired without changing the formal selection", async () => {
   const lastNonNativeThemeId = "genshin-night";
   const fx = fixture({
@@ -1107,7 +1552,7 @@ test("a committed theme remains authoritative when its derived session cache wri
   assert.equal(fx.calls.logs.at(-1).event, "theme_session_cache_write_failed");
 });
 
-test("a quick local custom image is healthy without impersonating a durable launcher theme", async () => {
+test("a custom-upload renderer is repaired back to the durable launcher theme", async () => {
   const fx = fixture();
   const controller = createSkinController(fx.deps);
   await controller.start();
@@ -1124,8 +1569,8 @@ test("a quick local custom image is healthy without impersonating a durable laun
 
   const result = await controller.tick();
 
-  assert.equal(result.action, "idle");
-  assert.equal(fx.calls.inject.length, injectsBefore);
+  assert.equal(result.action, "repair");
+  assert.equal(fx.calls.inject.length, injectsBefore + 1);
   assert.equal(fx.state.selectedThemeId, DEFAULT_THEME_ID);
   assert.equal(fx.state.lastNonNativeThemeId, DEFAULT_THEME_ID);
 });
@@ -1720,4 +2165,74 @@ test("a relaunch that restores CDP refills the budget for the next native start"
   fx.setNativeProcess({ ...NATIVE_PROCESS, pid: 6161, startedAt: "Fri Jul 17 19:00:00 2026" });
   assert.equal((await controller.tick()).action, "relaunch");
   assert.equal(fx.calls.restart.length, 2);
+});
+
+test("a stale publication is rejected before any theme-store mutation", async () => {
+  const fx = fixture({ state: { revision: 2 } });
+  const createdThemes = [];
+  const removedThemes = [];
+  fx.deps.createUserThemeFromBytes = async (input) => {
+    createdThemes.push(clone(input));
+    return { id: "user-orphaned-theme" };
+  };
+  fx.deps.removeUserTheme = async ({ id }) => {
+    removedThemes.push(id);
+    return { removed: true };
+  };
+  const controller = createSkinController(fx.deps);
+  await controller.start();
+  const image = "data:image/png;base64," +
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]).toString("base64");
+  // renderer 以 revision 1 发起发布，控制器状态已前进到 revision 2：CAS 必冲突。
+  fx.setHealth(rendererRequestHealth({
+    schemaVersion: 1,
+    requestId: "d".repeat(32),
+    action: "publish-user-theme",
+    capability: CONTROL_TOKEN,
+    expectedRevision: 1,
+    name: "冲突的主题",
+    image,
+  }));
+
+  await controller.tick();
+
+  assert.equal(createdThemes.length, 0, "revision is validated under the lease before publication");
+  assert.deepEqual(removedThemes, [], "a stale publication must never remove an existing theme");
+  assert.equal(fx.state.selectedThemeId, DEFAULT_THEME_ID);
+  assert.ok(
+    fx.calls.logs.some((entry) => entry.event === "renderer_control_request_failed"),
+    "the original publish failure must still surface",
+  );
+});
+
+test("stale publication does not invoke destructive cleanup", async () => {
+  const fx = fixture({ state: { revision: 2 } });
+  fx.deps.createUserThemeFromBytes = async () => ({ id: "user-stuck-theme" });
+  fx.deps.removeUserTheme = async () => {
+    throw new Error("cleanup failed");
+  };
+  const controller = createSkinController(fx.deps);
+  await controller.start();
+  const image = "data:image/png;base64," +
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]).toString("base64");
+  fx.setHealth(rendererRequestHealth({
+    schemaVersion: 1,
+    requestId: "e".repeat(32),
+    action: "publish-user-theme",
+    capability: CONTROL_TOKEN,
+    expectedRevision: 1,
+    name: "清理失败的主题",
+    image,
+  }));
+
+  await controller.tick();
+
+  assert.ok(
+    !fx.calls.logs.some((entry) => entry.event === "user_theme_publish_cleanup_failed"),
+    "no cleanup should run for a rejected stale request",
+  );
+  assert.ok(
+    fx.calls.logs.some((entry) => entry.event === "renderer_control_request_failed"),
+    "the publish error must not be masked by the cleanup failure",
+  );
 });

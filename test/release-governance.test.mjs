@@ -6,6 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
+import { inflateRawSync } from "node:zlib";
+import { Readable } from "node:stream";
+import yazl from "yazl";
 
 import {
   packageSkill,
@@ -39,26 +42,158 @@ test("security documentation states the real CDP and control-channel boundary", 
   assert.match(text, /不要.*公开.*Issue/s);
 });
 
+test("release:check runs provenance and the full suite without recursion", async () => {
+  const packageJson = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
+  const command = packageJson.scripts?.["release:check"];
+  assert.equal(typeof command, "string");
+  assert.match(command, /check-asset-provenance\.mjs --release/);
+  assert.match(command, /(?:^|&&\s*)node --test(?:\s|$)/);
+  assert.doesNotMatch(command, /npm run release:check/);
+});
+
 test("tracked source contains no backup assets or ignored reports", async () => {
   const tracked = await gitLines("ls-files");
   assert.equal(tracked.some((path) => path.includes(".before-")), false);
   assert.equal(tracked.some((path) => path.startsWith("reports/")), false);
 });
 
-test("tracked skill artifact is the exact deterministic build of current source", async (t) => {
+test("packaged Swift source has an explicit cross-platform LF contract", async () => {
+  const attributes = await readFile(new URL("../.gitattributes", import.meta.url), "utf8");
+  assert.match(attributes, /^\*\.swift text eol=lf$/m);
+});
+
+test("real macOS launcher integration tests are Darwin-gated", async () => {
+  const source = await readFile(new URL("./macos-launcher.test.mjs", import.meta.url), "utf8");
+  assert.match(source, /const macosTest = process\.platform === "darwin" \? test : test\.skip;/);
+  assert.doesNotMatch(source, /^(?:  )?test\(/m);
+});
+
+// Compare archive semantics across supported Node/zlib versions. Byte-for-byte
+// reproducibility within one toolchain is covered by skill-package.test.mjs.
+function archiveContents(buffer) {
+  const end = buffer.length - 22;
+  assert.equal(buffer.readUInt32LE(end), 0x06054b50, "ZIP EOCD without comment");
+  const count = buffer.readUInt16LE(end + 10);
+  let offset = buffer.readUInt32LE(end + 16);
+  const entries = [];
+  for (let i = 0; i < count; i++) {
+    assert.equal(buffer.readUInt32LE(offset), 0x02014b50, "ZIP central header");
+    const nameLength = buffer.readUInt16LE(offset + 28);
+    const extraLength = buffer.readUInt16LE(offset + 30);
+    const commentLength = buffer.readUInt16LE(offset + 32);
+    const nameStart = offset + 46;
+    const name = buffer.subarray(nameStart, nameStart + nameLength);
+    const local = buffer.readUInt32LE(offset + 42);
+    assert.equal(buffer.readUInt32LE(local), 0x04034b50, "ZIP local header");
+    const localNameLength = buffer.readUInt16LE(local + 26);
+    const localExtraLength = buffer.readUInt16LE(local + 28);
+    assert.deepEqual(buffer.subarray(local + 30, local + 30 + localNameLength), name);
+    const dataStart = local + 30 + localNameLength + localExtraLength;
+    const compressedSize = buffer.readUInt32LE(offset + 20);
+    const method = buffer.readUInt16LE(offset + 10);
+    const flags = buffer.readUInt16LE(offset + 8);
+    const crc = buffer.readUInt32LE(offset + 16);
+    const size = buffer.readUInt32LE(offset + 24);
+    assert.equal(buffer.readUInt16LE(local + 6), flags, "ZIP local flags");
+    assert.equal(buffer.readUInt16LE(local + 8), method, "ZIP local compression method");
+    const expectedFields = [crc, compressedSize, size];
+    const localFields = [14, 18, 22].map((field) => buffer.readUInt32LE(local + field));
+    if (flags & 8) {
+      // Streaming writers defer CRC/sizes to the data descriptor. Local values
+      // may be placeholders or already known, but must never contradict it.
+      localFields.forEach((value, field) => assert.ok(
+        value === 0 || value === expectedFields[field], "ZIP local deferred CRC/size",
+      ));
+      let descriptor = dataStart + compressedSize;
+      if (buffer.readUInt32LE(descriptor) === 0x08074b50) descriptor += 4;
+      assert.deepEqual(
+        [0, 4, 8].map((field) => buffer.readUInt32LE(descriptor + field)),
+        expectedFields,
+        "ZIP data descriptor CRC/sizes",
+      );
+    } else {
+      assert.deepEqual(localFields, expectedFields, "ZIP local CRC/sizes");
+    }
+    assert.ok(method === 0 || method === 8, "supported ZIP compression");
+    const compressed = buffer.subarray(dataStart, dataStart + compressedSize);
+    const data = method === 8 ? inflateRawSync(compressed) : compressed;
+    assert.equal(data.length, buffer.readUInt32LE(offset + 24), "uncompressed size");
+    entries.push({
+      name: name.toString("utf8"),
+      flags: buffer.readUInt16LE(offset + 8),
+      method,
+      timestamp: buffer.subarray(offset + 12, offset + 16).toString("hex"),
+      crc: buffer.readUInt32LE(offset + 16),
+      attributes: buffer.subarray(offset + 36, offset + 42).toString("hex"),
+      extra: buffer.subarray(nameStart + nameLength, nameStart + nameLength + extraLength).toString("hex"),
+      comment: buffer.subarray(nameStart + nameLength + extraLength, nameStart + nameLength + extraLength + commentLength).toString("hex"),
+      localMetadata: buffer.subarray(local + 4, local + 14).toString("hex"),
+      localExtra: buffer.subarray(local + 30 + localNameLength, dataStart).toString("hex"),
+      contentHash: createHash("sha256").update(data).digest("hex"),
+    });
+    offset = nameStart + nameLength + extraLength + commentLength;
+  }
+  assert.equal(offset, end, "complete ZIP central directory");
+  return entries;
+}
+
+async function syntheticArchive(content, compressionLevel, mode = 0o100644, streamed = false) {
+  const zip = new yazl.ZipFile();
+  const options = {
+    mtime: new Date(TRACKED_PACKAGE_SOURCE_DATE_EPOCH * 1000), mode, compressionLevel,
+  };
+  if (streamed) zip.addReadStream(Readable.from([Buffer.from(content)]), "example.txt", options);
+  else zip.addBuffer(Buffer.from(content), "example.txt", options);
+  zip.end();
+  const chunks = [];
+  for await (const chunk of zip.outputStream) chunks.push(chunk);
+  return Buffer.concat(chunks);
+}
+
+test("archive comparison ignores compressed representation but detects content and mode drift", async () => {
+  const text = "same source content".repeat(100);
+  const first = await syntheticArchive(text, 1);
+  const second = await syntheticArchive(text, 9);
+  assert.equal(first.equals(second), false);
+  assert.deepEqual(archiveContents(first), archiveContents(second));
+  assert.notDeepEqual(archiveContents(first), archiveContents(await syntheticArchive("stale source", 9)));
+  assert.notDeepEqual(archiveContents(first), archiveContents(await syntheticArchive(text, 9, 0o100755)));
+});
+
+test("archive comparison rejects contradictory local CRC/sizes and streaming descriptors", async () => {
+  for (const streamed of [false, true]) {
+    const valid = await syntheticArchive("valid content".repeat(100), 9, 0o100644, streamed);
+    assert.equal(Boolean(valid.readUInt16LE(6) & 8), streamed);
+    assert.doesNotThrow(() => archiveContents(valid));
+    for (const field of [14, 18, 22]) {
+      const damaged = Buffer.from(valid);
+      damaged.writeUInt32LE((damaged.readUInt32LE(field) + 1) >>> 0, field);
+      assert.throws(() => archiveContents(damaged), /ZIP local.*CRC\/size/);
+    }
+    if (streamed) {
+      const end = valid.length - 22;
+      const central = valid.readUInt32LE(end + 16);
+      const dataStart = 30 + valid.readUInt16LE(26) + valid.readUInt16LE(28);
+      const descriptor = dataStart + valid.readUInt32LE(central + 20);
+      const crcOffset = descriptor + (valid.readUInt32LE(descriptor) === 0x08074b50 ? 4 : 0);
+      const damaged = Buffer.from(valid);
+      damaged.writeUInt32LE((damaged.readUInt32LE(crcOffset) + 1) >>> 0, crcOffset);
+      assert.throws(() => archiveContents(damaged), /ZIP data descriptor CRC\/sizes/);
+    }
+  }
+});
+
+test("tracked skill artifact matches current source content and metadata", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "heige-tracked-package-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const candidate = join(directory, "candidate.skill");
   await packageSkill(candidate, { sourceDateEpoch: TRACKED_PACKAGE_SOURCE_DATE_EPOCH });
   const expected = await readFile(candidate);
   const tracked = await readFile(new URL("../output/heige-codex-skin-studio.skill", import.meta.url));
-  const expectedHash = createHash("sha256").update(expected).digest("hex");
-  const trackedHash = createHash("sha256").update(tracked).digest("hex");
-
-  assert.equal(
-    tracked.equals(expected),
-    true,
-    `tracked .skill is stale; expected ${expectedHash}, observed ${trackedHash}`,
+  assert.deepEqual(
+    archiveContents(tracked),
+    archiveContents(expected),
+    "tracked .skill content or metadata is stale; rebuild with package-skill.mjs",
   );
 });
 
@@ -69,14 +204,20 @@ test("every tracked visual asset has exactly one provenance row", async () => {
   });
 });
 
-test("public Release fails closed while packaged visual rights are unresolved", async () => {
-  await assert.rejects(
-    execFileAsync(process.execPath, ["scripts/check-asset-provenance.mjs", "--release"], {
+test("public Release accepts the project owner's explicit distribution decision", async () => {
+  const { stdout } = await execFileAsync(
+    process.execPath,
+    ["scripts/check-asset-provenance.mjs", "--release"],
+    {
       cwd: root,
       encoding: "utf8",
-    }),
-    /公开 Release 已阻断|public release.*blocked/i,
+    },
   );
+  const tracked = (await gitLines("ls-files")).filter((path) => (
+    /^(?:assets|themes|custom-pet|docs\/images)\/.*\.(?:png|jpe?g|webp|icns)$/i.test(path)
+  ));
+  assert.ok(tracked.length > 0, "the tracked visual inventory must not be empty");
+  assert.equal(stdout.trim(), `public release provenance accepted: ${tracked.length} visual assets`);
 });
 
 test("notice does not pretend a disclaimer grants redistribution rights", async () => {

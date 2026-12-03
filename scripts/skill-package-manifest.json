@@ -44,6 +44,18 @@
       "exclude": []
     },
     {
+      "source": "src/compat-anchors.mjs",
+      "destination": "payload/src/compat-anchors.mjs",
+      "recursive": false,
+      "exclude": []
+    },
+    {
+      "source": "src/compat.mjs",
+      "destination": "payload/src/compat.mjs",
+      "recursive": false,
+      "exclude": []
+    },
+    {
       "source": "src/constants.mjs",
       "destination": "payload/src/constants.mjs",
       "recursive": false,
@@ -76,6 +88,12 @@
     {
       "source": "src/install-transaction.mjs",
       "destination": "payload/src/install-transaction.mjs",
+      "recursive": false,
+      "exclude": []
+    },
+    {
+      "source": "src/launcher-panel-state.mjs",
+      "destination": "payload/src/launcher-panel-state.mjs",
       "recursive": false,
       "exclude": []
     },
@@ -116,8 +134,20 @@
       "exclude": []
     },
     {
+      "source": "src/macos-launcher-recovery.mjs",
+      "destination": "payload/src/macos-launcher-recovery.mjs",
+      "recursive": false,
+      "exclude": []
+    },
+    {
       "source": "src/macos-launcher.mjs",
       "destination": "payload/src/macos-launcher.mjs",
+      "recursive": false,
+      "exclude": []
+    },
+    {
+      "source": "src/macos-state-root.mjs",
+      "destination": "payload/src/macos-state-root.mjs",
       "recursive": false,
       "exclude": []
     },
@@ -146,8 +176,20 @@
       "exclude": []
     },
     {
+      "source": "src/products.mjs",
+      "destination": "payload/src/products.mjs",
+      "recursive": false,
+      "exclude": []
+    },
+    {
       "source": "src/resource-limits.mjs",
       "destination": "payload/src/resource-limits.mjs",
+      "recursive": false,
+      "exclude": []
+    },
+    {
+      "source": "src/skin-css-workbuddy.mjs",
+      "destination": "payload/src/skin-css-workbuddy.mjs",
       "recursive": false,
       "exclude": []
     },
@@ -182,6 +224,12 @@
       "exclude": []
     },
     {
+      "source": "src/theme-center-style.mjs",
+      "destination": "payload/src/theme-center-style.mjs",
+      "recursive": false,
+      "exclude": []
+    },
+    {
       "source": "src/theme-schema.mjs",
       "destination": "payload/src/theme-schema.mjs",
       "recursive": false,
@@ -190,6 +238,12 @@
     {
       "source": "src/theme-store.mjs",
       "destination": "payload/src/theme-store.mjs",
+      "recursive": false,
+      "exclude": []
+    },
+    {
+      "source": "src/update-check.mjs",
+      "destination": "payload/src/update-check.mjs",
       "recursive": false,
       "exclude": []
     },
@@ -203,6 +257,18 @@
       "source": "src/windows-secure-fs.mjs",
       "destination": "payload/src/windows-secure-fs.mjs",
       "recursive": false,
+      "exclude": []
+    },
+    {
+      "source": "assets/launcher",
+      "destination": "payload/assets/launcher",
+      "recursive": true,
+      "exclude": []
+    },
+    {
+      "source": "native/macos-launcher",
+      "destination": "payload/native/macos-launcher",
+      "recursive": true,
       "exclude": []
     },
     {
@@ -226,6 +292,7 @@
         "package-skill.command",
         "package-skill.mjs",
         "skill-package-manifest.json",
+        "sync-derived.mjs",
         "sync-llms.mjs",
         "update-release-hash.mjs"
       ]

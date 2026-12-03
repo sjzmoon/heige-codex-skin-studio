@@ -1,5 +1,22 @@
 import { HEX_COLOR } from "./constants.mjs";
 
+// 50 档是旧版视觉基准；数值越大，遮罩越通透。百分比下限保护文字阅读。
+export const TRANSPARENCY = {
+  defaultValue: 50,
+  minOpacity: 60,
+  factor: 0.4,
+  surfaces: {
+    surface: 90,
+    panel: 94,
+    "root-side": 96,
+    "root-bottom": 78,
+    sidebar: 88,
+    main: 74,
+    readability: 90,
+    composer: 80,
+  },
+};
+
 const DEFAULT_COLORS = {
   accent: "#24c9d7",
   secondary: "#ef8fd3",
@@ -44,8 +61,9 @@ export function buildSkinCss({ theme, heroDataUrl, logoDataUrl = null, polaroidD
   --heige-secondary: ${colors.secondary};
   --heige-surface: ${colors.surface};
   --heige-text: ${colors.text};
-  --color-background-surface: color-mix(in srgb, var(--heige-surface) 90%, transparent) !important;
-  --color-background-panel: color-mix(in srgb, var(--heige-surface) 94%, transparent) !important;
+  --heige-native-light-ink: #172033;
+  --color-background-surface: color-mix(in srgb, var(--heige-surface) var(--heige-surface-opacity, 90%), transparent) !important;
+  --color-background-panel: color-mix(in srgb, var(--heige-surface) var(--heige-panel-opacity, 94%), transparent) !important;
   --color-background-button-primary: var(--heige-accent) !important;
   --color-text-foreground: var(--heige-text) !important;
   --color-border: color-mix(in srgb, var(--heige-accent) 45%, transparent) !important;
@@ -54,14 +72,15 @@ export function buildSkinCss({ theme, heroDataUrl, logoDataUrl = null, polaroidD
 #root {
   color: var(--heige-text) !important;
   background:
-    linear-gradient(90deg, color-mix(in srgb, var(--heige-surface) 96%, transparent) 0 22%, transparent 46%),
-    linear-gradient(180deg, transparent 0 45%, color-mix(in srgb, var(--heige-surface) 78%, transparent) 78% 100%),
-    url(${JSON.stringify(heroDataUrl)}) right center / cover no-repeat fixed !important;
+    linear-gradient(90deg, color-mix(in srgb, var(--heige-surface) var(--heige-root-side-opacity, 96%), transparent) 0 22%, transparent 46%),
+    linear-gradient(180deg, transparent 0 45%, color-mix(in srgb, var(--heige-surface) var(--heige-root-bottom-opacity, 78%), transparent) 78% 100%),
+    /* 不用 fixed 背景附着：流式输出/滚动时会强制整视口逐帧重绘 */
+    url(${JSON.stringify(heroDataUrl)}) right center / cover no-repeat !important;
 }
 
 #root::before {
   position: fixed;
-  z-index: 20;
+  z-index: 0;
   top: 76px;
   left: max(380px, 24vw);
   content: ${copy(theme.copy?.brand)};
@@ -73,7 +92,7 @@ export function buildSkinCss({ theme, heroDataUrl, logoDataUrl = null, polaroidD
 
 #root::after {
   position: fixed;
-  z-index: 20;
+  z-index: 0;
   top: 120px;
   left: max(380px, 24vw);
   max-width: 42vw;
@@ -85,29 +104,92 @@ export function buildSkinCss({ theme, heroDataUrl, logoDataUrl = null, polaroidD
 }
 
 .app-shell-left-panel {
-  background: color-mix(in srgb, var(--heige-surface) 88%, transparent) !important;
+  position: relative;
+  z-index: 2;
+  background: color-mix(in srgb, var(--heige-surface) var(--heige-sidebar-opacity, 88%), transparent) !important;
   border-right: 1px solid color-mix(in srgb, var(--heige-accent) 45%, transparent) !important;
-  backdrop-filter: blur(20px) saturate(1.12);
+  /* 常驻侧栏覆盖动态背景，禁用背景采样以避免滚动和流式输出逐帧重合成。 */
+  backdrop-filter: none !important;
 }
 
 .main-surface,
-.browser-main-surface {
-  background: linear-gradient(180deg, transparent 0 40%, color-mix(in srgb, var(--heige-surface) 74%, transparent) 100%) !important;
+.browser-main-surface,
+[data-app-shell-main-surface="default"] {
+  position: relative;
+  z-index: 1;
+  background: linear-gradient(180deg, transparent 0 40%, color-mix(in srgb, var(--heige-surface) var(--heige-main-opacity, 74%), transparent) 100%) !important;
+}
+
+[data-local-conversation-final-assistant],
+[data-response-annotation-conversation] {
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+}
+
+:root[data-heige-readability="on"] [data-response-annotation-conversation] {
+  box-sizing: border-box;
+  color: var(--heige-text) !important;
+  background: color-mix(in srgb, var(--heige-surface) var(--heige-readability-opacity, 90%), transparent) !important;
+  border: 1px solid color-mix(in srgb, var(--heige-accent) 18%, transparent) !important;
+  border-radius: 22px;
+  padding: 14px 16px 12px;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+}
+
+/* 保护代码块结构边界与操作按钮清晰度，防止命令与正文混成一大块 */
+[data-response-annotation-conversation] pre,
+[data-local-conversation-final-assistant] pre {
+  box-sizing: border-box;
+  background-color: color-mix(in srgb, var(--color-background-surface), #000 8%) !important;
+  border: 1px solid color-mix(in srgb, var(--heige-accent) 20%, transparent) !important;
+  border-radius: 8px;
+}
+
+[data-response-annotation-conversation] pre button,
+[data-local-conversation-final-assistant] pre button {
+  color: var(--heige-native-light-ink) !important;
 }
 
 .composer-surface-chrome,
 [data-user-message-bubble],
-[data-local-conversation-final-assistant],
 [data-codex-approval-surface] {
   color: var(--heige-text) !important;
-  border-color: color-mix(in srgb, var(--heige-accent) 48%, transparent) !important;
-  background: color-mix(in srgb, var(--heige-surface) 88%, transparent) !important;
-  box-shadow: 0 8px 24px color-mix(in srgb, var(--heige-accent) 18%, transparent) !important;
-  backdrop-filter: blur(18px) saturate(1.08);
+  border: 1px solid color-mix(in srgb, var(--heige-accent) 24%, transparent) !important;
+  /* 半透明色保留层次，禁用 blur：气泡移动和流式输出时不能持续采样背景。 */
+  background: color-mix(in srgb, var(--heige-surface) var(--heige-composer-opacity, 80%), transparent) !important;
+  box-shadow: 0 8px 24px color-mix(in srgb, var(--heige-accent) 12%, transparent) !important;
+  backdrop-filter: none !important;
 }
 
 [data-app-action-sidebar-thread-active="true"] {
   background: linear-gradient(90deg, color-mix(in srgb, var(--heige-accent) 22%, transparent), color-mix(in srgb, var(--heige-secondary) 16%, transparent)) !important;
+}
+
+/* 非当前任务不常驻展示共享工作区的 PR 状态，悬停时仍可检查。
+ * 直接命中 svg 而不做父级反向匹配：流式输出高频改 DOM 时反向失效扫描代价最高。 */
+[data-app-action-sidebar-thread-active="false"] svg[class*="pr-status-dot-color"] {
+  opacity: 0 !important;
+}
+
+[data-app-action-sidebar-thread-active="false"]:hover svg[class*="pr-status-dot-color"] {
+  opacity: 1 !important;
+}
+
+/*
+ * Codex 的原生信息看板与顶部雾面按钮保持浅色背景。
+ * 深色主题不能让这些局部表面继续继承浅色主题正文，否则会失去对比度。
+ */
+[data-pip-obstacle="thread-summary-panel"] button,
+[data-pip-obstacle="thread-summary-panel"] .text-fade-truncate,
+[data-pip-obstacle="thread-summary-panel"] .text-token-foreground {
+  color: var(--heige-native-light-ink) !important;
+}
+
+div.no-drag.pointer-events-auto button.bg-token-bg-fog {
+  color: var(--heige-native-light-ink) !important;
 }
 ${logoDataUrl === null ? "" : `
 /* 侧栏工作区标题换品牌 Logo，按钮仍可点开模式切换 */

@@ -10,7 +10,9 @@ param(
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 . (Join-Path $PSScriptRoot "lib\common.ps1")
+. (Join-Path $PSScriptRoot "lib\entrypoints.ps1")
 . (Join-Path $PSScriptRoot "lib\start-menu.ps1")
+. (Join-Path $PSScriptRoot "lib\bat-exit.ps1")
 
 $script:HeiGeInstallProduct = "heige-codex-skin-studio"
 $script:HeiGeInstallJournalLimit = 131072
@@ -401,6 +403,21 @@ function Complete-HeiGeWindowsInstall {
         -Action finalize -Participant $Journal.Participants.Tree | Out-Null
 }
 
+function Stop-HeiGeInstallTreeHolders {
+    param([Parameter(Mandatory = $true)][string]$InstallRoot)
+    # publish 会 rename 稳定树；常驻后台若仍从该目录跑 Node，Windows 会 EPERM。
+    $taskName = $script:HeiGeProductionTaskName
+    $stateDirectory = Resolve-HeiGeScopedStateDirectory -StateDirectory $null
+    try {
+        Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+    } catch {
+        # 任务不存在或已停止时忽略；后续精确杀进程仍会清占用。
+    }
+    Stop-HeiGeBackgroundControllerProcesses -TaskName $taskName `
+        -StateDirectory $stateDirectory | Out-Null
+    Stop-HeiGeControllerResidue -InstallRoot $InstallRoot | Out-Null
+}
+
 function Recover-HeiGeWindowsInstall {
     param(
         [Parameter(Mandatory = $true)][string]$JournalPath,
@@ -453,11 +470,39 @@ function Enter-HeiGeInstallMutex {
 
 function Invoke-HeiGePostCommitApply {
     param([Parameter(Mandatory = $true)][string]$ApplyScript)
+    if (-not (Test-Path -LiteralPath $ApplyScript -PathType Leaf)) {
+        throw "安装已完成，但找不到首次应用脚本：$ApplyScript"
+    }
+    # 子进程执行 apply：apply.ps1 会 exit，不可 & 进当前安装进程，否则会跳过 mutex finally。
+    # 嵌套时关掉暂停提示，避免与外层 install 页脚重复。
+    $powershell = Get-HeiGeWindowsPowerShellPath
+    $previousNoPause = $env:HEIGE_NO_PAUSE
+    $previousHint = $env:HEIGE_SHOW_PAUSE_HINT
+    $env:HEIGE_NO_PAUSE = "1"
+    Remove-Item Env:HEIGE_SHOW_PAUSE_HINT -ErrorAction SilentlyContinue
     try {
-        & $ApplyScript
-        if (-not $?) { throw "Windows apply did not complete successfully" }
-    } catch {
-        throw "安装已完成，但首次应用失败，可重试 scripts\windows\apply.ps1：$($_.Exception.Message)"
+        $process = Start-Process -FilePath $powershell -ArgumentList @(
+            "-NoProfile",
+            "-ExecutionPolicy", "Bypass",
+            "-File", (ConvertTo-HeiGeQuotedArgument -Value $ApplyScript)
+        ) -Wait -PassThru -NoNewWindow
+    } finally {
+        if ($null -eq $previousNoPause -or $previousNoPause -eq "") {
+            Remove-Item Env:HEIGE_NO_PAUSE -ErrorAction SilentlyContinue
+        } else {
+            $env:HEIGE_NO_PAUSE = $previousNoPause
+        }
+        if ($null -eq $previousHint -or $previousHint -eq "") {
+            Remove-Item Env:HEIGE_SHOW_PAUSE_HINT -ErrorAction SilentlyContinue
+        } else {
+            $env:HEIGE_SHOW_PAUSE_HINT = $previousHint
+        }
+    }
+    if ($null -eq $process) {
+        throw "安装已完成，但首次应用未能启动，可重试 scripts\windows\apply.ps1"
+    }
+    if ([int]$process.ExitCode -ne 0) {
+        throw "安装已完成，但首次应用失败，可重试 scripts\windows\apply.ps1（退出码 $($process.ExitCode)）"
     }
 }
 
@@ -546,6 +591,7 @@ function Invoke-HeiGeWindowsInstall {
             $journal = Update-HeiGeInstallJournal -Path $journalPath -Document $journal `
                 -Phase "participants-prepared"
 
+            Stop-HeiGeInstallTreeHolders -InstallRoot $target
             Invoke-HeiGeTreeParticipant -Node $node -TransactionScript $transactionScript `
                 -Action publish -Participant $journal.Participants.Tree | Out-Null
             $journal = Update-HeiGeInstallJournal -Path $journalPath -Document $journal `
@@ -593,5 +639,8 @@ function Invoke-HeiGeWindowsInstall {
 }
 
 if ($MyInvocation.InvocationName -ne ".") {
-    Invoke-HeiGeWindowsInstall @PSBoundParameters
+    $boundParameters = $PSBoundParameters
+    Invoke-HeiGeBatEntrypoint {
+        Invoke-HeiGeWindowsInstall @boundParameters
+    }
 }

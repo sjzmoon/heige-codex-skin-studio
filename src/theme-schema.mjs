@@ -27,6 +27,7 @@ const IMAGE_MIME = new Map([
   [".jpeg", "image/jpeg"],
   [".webp", "image/webp"],
 ]);
+const APPEARANCES = new Set(["system", "light", "dark"]);
 const HEX_COLOR = /^#[0-9A-F]{6}$/i;
 const THEME_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const DEFAULT_COLORS = {
@@ -102,6 +103,56 @@ function normalizeCopy(copy) {
   );
 }
 
+function normalizePreviewFocus(previewFocus) {
+  if (previewFocus == null) return { x: 50, y: 50 };
+  if (
+    !isRecord(previewFocus)
+    || Object.keys(previewFocus).length !== 2
+    || !Object.hasOwn(previewFocus, "x")
+    || !Object.hasOwn(previewFocus, "y")
+    || !Number.isInteger(previewFocus.x)
+    || !Number.isInteger(previewFocus.y)
+    || previewFocus.x < 0
+    || previewFocus.x > 100
+    || previewFocus.y < 0
+    || previewFocus.y > 100
+  ) {
+    throw new Error("theme preview focus must contain integer x and y values from 0 through 100");
+  }
+  return { x: previewFocus.x, y: previewFocus.y };
+}
+
+function normalizeThumbnailZoom(thumbnailZoom) {
+  if (thumbnailZoom == null) return 100;
+  if (
+    !Number.isInteger(thumbnailZoom)
+    || thumbnailZoom < 100
+    || thumbnailZoom > 400
+  ) {
+    throw new Error("theme thumbnail zoom must be an integer from 100 through 400");
+  }
+  return thumbnailZoom;
+}
+
+function normalizeThumbnailFocus(thumbnailFocus) {
+  if (thumbnailFocus == null) return { x: 50, y: 50 };
+  if (
+    !isRecord(thumbnailFocus)
+    || Object.keys(thumbnailFocus).length !== 2
+    || !Object.hasOwn(thumbnailFocus, "x")
+    || !Object.hasOwn(thumbnailFocus, "y")
+    || !Number.isInteger(thumbnailFocus.x)
+    || !Number.isInteger(thumbnailFocus.y)
+    || thumbnailFocus.x < 0
+    || thumbnailFocus.x > 100
+    || thumbnailFocus.y < 0
+    || thumbnailFocus.y > 100
+  ) {
+    throw new Error("theme thumbnail focus must contain integer x and y values from 0 through 100");
+  }
+  return { x: thumbnailFocus.x, y: thumbnailFocus.y };
+}
+
 export function validateThemeManifest(input) {
   if (!isRecord(input)) {
     throw new Error("theme manifest must be an object");
@@ -115,6 +166,10 @@ export function validateThemeManifest(input) {
   if (typeof input.name !== "string" || !input.name.trim()) {
     throw new Error("theme name must be a non-empty string");
   }
+  const appearance = input.appearance ?? "system";
+  if (typeof appearance !== "string" || !APPEARANCES.has(appearance)) {
+    throw new Error("theme appearance must be system, light, or dark");
+  }
 
   return {
     schemaVersion: THEME_SCHEMA_VERSION,
@@ -123,6 +178,10 @@ export function validateThemeManifest(input) {
     hero: normalizeHero(input.hero),
     logo: input.logo === undefined || input.logo === null ? null : normalizeAssetPath(input.logo, "logo"),
     polaroid: input.polaroid === undefined || input.polaroid === null ? null : normalizeAssetPath(input.polaroid, "polaroid"),
+    appearance,
+    previewFocus: normalizePreviewFocus(input.previewFocus),
+    thumbnailFocus: normalizeThumbnailFocus(input.thumbnailFocus),
+    thumbnailZoom: normalizeThumbnailZoom(input.thumbnailZoom),
     colors: normalizeColors(input.colors),
     copy: normalizeCopy(input.copy),
   };

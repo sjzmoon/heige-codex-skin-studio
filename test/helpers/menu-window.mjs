@@ -49,6 +49,7 @@ async function flushMicrotasks(window) {
 }
 
 export async function menuWindow({
+  currentVersion = "5.2.2",
   persistenceEnabled = true,
   revision = 7,
   BroadcastChannelClass,
@@ -62,13 +63,34 @@ export async function menuWindow({
     css: "html { color: #123456; }",
   }],
   fetch,
+  electronBridgeFactory,
+  transparencyControl,
 } = {}) {
   const window = new Window({ url: "app://-/index.html" });
+  if (electronBridgeFactory) {
+    window.electronBridge = electronBridgeFactory(window);
+  }
   let backendPersistence = persistenceEnabled;
   let backendRevision = revision;
   window.fetch = fetch ?? (async (url, options) => {
     const body = JSON.parse(options.body);
     backendRevision += 1;
+    if (String(url).endsWith("/v1/user-theme")) {
+      if (body.action === "delete") {
+        return jsonResponse(200, {
+          ok: true,
+          persistenceEnabled: backendPersistence,
+          revision: backendRevision,
+          themeId: "miku-488137",
+        });
+      }
+      return jsonResponse(200, {
+        ok: true,
+        persistenceEnabled: backendPersistence,
+        revision: backendRevision,
+        themeId: "uploaded-skin-0123456789abcdef",
+      });
+    }
     if (String(url).endsWith("/v1/theme")) {
       return jsonResponse(200, {
         ok: true,
@@ -90,6 +112,7 @@ export async function menuWindow({
   const buildOptions = {
     styleId: "heige-codex-skin-style",
     menuId: "heige-codex-skin-menu",
+    currentVersion,
     activeId,
     preferStored,
     entries,
@@ -101,6 +124,7 @@ export async function menuWindow({
       token: CONTROL_TOKEN,
       launcherName: "HeiGe 皮肤启动器",
     },
+    ...(transparencyControl === undefined ? {} : { transparencyControl }),
   };
   const inject = () => window.eval(buildSkinMenuScript(buildOptions));
   inject();
@@ -109,22 +133,45 @@ export async function menuWindow({
   const page = {
     window,
     document: window.document,
-    get trigger() { return window.document.querySelector("#heige-codex-skin-menu > button"); },
-    get panel() { return query("menu-panel"); },
+    get trigger() { return query("menu-trigger") ?? window.document.querySelector("#heige-codex-skin-menu > button"); },
+    get panel() { return query("theme-center") ?? query("menu-panel"); },
+    get backdrop() { return query("theme-center-backdrop"); },
+    get closeButton() { return query("theme-center-close"); },
+    get saveState() { return query("save-state"); },
+    get currentHero() { return query("current-theme-hero"); },
+    get versionText() { return query("update-version"); },
+    get updateButton() { return query("update-check"); },
+    get runtime() { return window.__heigeCodexSkinRuntime; },
     get switch() { return query("persistence-switch"); },
+    get readabilitySwitch() { return query("readability-switch"); },
+    get readabilityEnabled() {
+      return window.document.documentElement.dataset.heigeReadability === "on";
+    },
     get confirmation() { return query("persistence-confirmation"); },
     get cancel() { return query("persistence-cancel"); },
     get confirm() { return query("persistence-confirm"); },
     get alert() { return query("persistence-alert"); },
     get themeId() { return window.document.documentElement.dataset.heigeCodexSkin ?? null; },
     get hidden() {
-      return window.document.querySelector("#heige-codex-skin-menu > button").textContent === "";
+      return this.trigger.dataset.hidden === "true";
     },
     get controlRevision() {
       return window.__heigeCodexSkin.getPersistenceState().revision;
     },
     async clickPersistenceSwitch() {
       query("persistence-switch").click();
+      await flushMicrotasks(window);
+    },
+    async toggleReadability() {
+      query("readability-switch").click();
+      await flushMicrotasks(window);
+    },
+    async keyReadabilitySwitch(key) {
+      query("readability-switch").dispatchEvent(new window.KeyboardEvent("keydown", {
+        key,
+        bubbles: true,
+        cancelable: true,
+      }));
       await flushMicrotasks(window);
     },
     async clickConfirmOff() {
@@ -154,6 +201,18 @@ export async function menuWindow({
     },
     async pickTheme(id) {
       window.document.querySelector(`[data-heige-theme-id="${id}"]`).click();
+      await flushMicrotasks(window);
+    },
+    async deleteUserTheme(id) {
+      const button = window.document.querySelector(
+        `[data-heige-role="user-theme-row"][data-heige-theme-id="${id}"] [data-heige-role="user-theme-delete"]`,
+      );
+      if (!button) throw new Error("missing delete button for " + id);
+      button.click();
+      await flushMicrotasks(window);
+    },
+    async openThemeCenter() {
+      this.trigger.click();
       await flushMicrotasks(window);
     },
     async pickNative() {

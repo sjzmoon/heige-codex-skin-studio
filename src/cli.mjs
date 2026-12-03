@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { execFile as execFileCallback, spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
-import { dirname, isAbsolute, join, normalize, resolve, win32 } from "node:path";
+import { readFileSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, join, normalize, posix, relative, resolve, win32 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
@@ -20,8 +20,10 @@ import {
   classifyInjection,
   discoverCodex,
   listCodexProcesses,
+  parseCodexProcessTable,
   resolveCodexApp,
   runtimeDiagnostics,
+  readCodexVersion,
   sameProcessIdentity,
 } from "./codex-app.mjs";
 import {
@@ -30,8 +32,15 @@ import {
   NATIVE_THEME_ID,
   resolveStudioPaths,
 } from "./constants.mjs";
+import { runCompat, formatCompatReport } from "./compat.mjs";
 import { createSkinController } from "./controller.mjs";
-import { applySkin, removeSkin, skinStatus } from "./injector.mjs";
+import {
+  applySkin,
+  deliverThemeSelectionResult,
+  deliverUpdateCheckResult,
+  removeSkin,
+  skinStatus,
+} from "./injector.mjs";
 import {
   spawnDetachedLifecycle,
   writeLifecycleActionFile,
@@ -48,6 +57,7 @@ import {
   unregisterControllerAgent,
   wakeControllerAgent,
 } from "./macos-launch-agent.mjs";
+import { ensureLauncherOperationLock as ensureMacosLauncherOperationLock } from "./macos-launcher-recovery.mjs";
 import {
   macosInstallJournalPath,
   readMacosInstallJournal,
@@ -62,6 +72,10 @@ import {
 import { acquireOperationLock, withOperationLock } from "./operation-lock.mjs";
 import { installPet } from "./pet-installer.mjs";
 import {
+  createCachedUpdateChecker,
+  readCurrentPackageVersion,
+} from "./update-check.mjs";
+import {
   compareAndUpdateStudioState,
   createDefaultStudioState,
   migrateLegacyState,
@@ -73,10 +87,19 @@ import {
   writeStudioState,
 } from "./state-store.mjs";
 import { createStudioLogger } from "./studio-logger.mjs";
+import { buildLauncherPanelState } from "./launcher-panel-state.mjs";
 import { loadTheme } from "./theme-schema.mjs";
-import { createSingleImageTheme, listThemes } from "./theme-store.mjs";
+import {
+  createSingleImageTheme,
+  createSingleImageThemeFromBytes,
+  listThemes,
+  removeUserTheme as removeUserThemeFromStore,
+  resolveAndLoadTheme,
+} from "./theme-store.mjs";
+import { DEFAULT_PRODUCT_ID, isProductId, PRODUCT_IDS, productProfile } from "./products.mjs";
 import {
   classifyWindowsPreflightSnapshot,
+  queryWindowsLoopbackExempt,
   queryWindowsRuntimeSnapshot,
   validateWindowsRuntimeSnapshot,
 } from "./windows-runtime.mjs";
@@ -87,19 +110,34 @@ import {
 
 const execFile = promisify(execFileCallback);
 const repositoryRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
-const BOOLEAN_FLAGS = new Set(["background", "ephemeral", "once", "prefer-stored"]);
+const BOOLEAN_FLAGS = new Set([
+  "background",
+  "ephemeral",
+  "install-authorization-stdin",
+  "once",
+  "json",
+  "prefer-stored",
+  "restart",
+]);
 const COMMAND_OPTIONS = new Map([
   ["help", new Set()],
-  ["list", new Set()],
-  ["create", new Set(["image", "name"])],
-  ["customize", new Set(["image", "name", "port"])],
-  ["apply", new Set(["port", "prefer-stored", "theme"])],
-  ["enable-skin", new Set(["port", "theme"])],
-  ["set-persistence", new Set(["port", "revision"])],
-  ["pause", new Set(["port"])],
-  ["resume", new Set(["port"])],
-  ["restore", new Set(["port"])],
+  // list / create 只碰主题目录不碰宿主进程，但用户主题目录按产品隔离，
+  // 所以同样收 --app（HEIGE_SKIN_APP 环境变量本来就对所有命令生效，白名单不该更窄）
+  ["list", new Set(["app"])],
+  ["create", new Set(["image", "name", "app"])],
+  ["customize", new Set(["image", "name", "port", "app"])],
+  ["apply", new Set(["port", "prefer-stored", "restart", "theme", "app"])],
+  ["launcher-apply", new Set(["launcher-version", "port", "theme", "app"])],
+  ["launcher-close", new Set(["launcher-version", "port", "app"])],
+  ["launcher-repair", new Set(["launcher-version", "port", "app"])],
+  ["launcher-state", new Set(["app"])],
+  ["enable-skin", new Set(["port", "theme", "app"])],
+  ["set-persistence", new Set(["app", "install-authorization-stdin", "port", "revision"])],
+  ["pause", new Set(["port", "app"])],
+  ["resume", new Set(["port", "app"])],
+  ["restore", new Set(["port", "app"])],
   ["controller", new Set([
+    "app",
     "background",
     "ephemeral",
     "once",
@@ -108,8 +146,9 @@ const COMMAND_OPTIONS = new Map([
     "state-directory",
     "task-name",
   ])],
-  ["status", new Set(["port"])],
-  ["doctor", new Set(["port"])],
+  ["status", new Set(["port", "app"])],
+  ["doctor", new Set(["port", "app"])],
+  ["compat", new Set(["port", "json", "app"])],
   ["install-pet", new Set(["source"])],
 ]);
 const WINDOWS_PRODUCTION_TASK = "HeiGe Codex Skin Studio Controller";
@@ -194,8 +233,10 @@ function pathsAtStateRoot(base, stateRoot) {
   };
 }
 
-function controllerPaths({ platform, stateDirectory, taskName }) {
-  const base = resolveStudioPaths({ platform });
+function controllerPaths({ platform, stateDirectory, taskName, product = undefined }) {
+  // 常驻/临时 controller 的状态根必须跟着产品走，否则 WorkBuddy 的 controller
+  // 会去抢 Codex 的单例锁，表现成「已在运行」直接空转返回，皮肤一行都不注入
+  const base = resolveStudioPaths({ platform, product });
   if (stateDirectory === undefined) {
     if (platform === "win32" && typeof taskName === "string" && WINDOWS_TEST_TASK.test(taskName)) {
       throw new Error("Windows 隔离测试任务必须提供 --state-directory");
@@ -246,8 +287,17 @@ function windowsCliTestContext(platform, env = process.env) {
   return Object.freeze({ paths, taskName });
 }
 
-function portFrom(value) {
-  const port = value === undefined ? DEFAULT_CDP_PORT : Number(value);
+function productFrom(value, env = process.env) {
+  const selected = value ?? env.HEIGE_SKIN_APP;
+  if (selected === undefined || selected === null || selected === "") return "codex";
+  if (!isProductId(selected)) {
+    throw new Error(`--app 只能是 ${PRODUCT_IDS.join(" 或 ")}`);
+  }
+  return selected;
+}
+
+function portFrom(value, defaultPort = DEFAULT_CDP_PORT) {
+  const port = value === undefined ? defaultPort : Number(value);
   if (!Number.isInteger(port) || port < 1024 || port > 65535) {
     throw new Error("--port 必须是 1024 到 65535 的整数");
   }
@@ -359,6 +409,13 @@ async function lockOptions(paths, platform = process.platform) {
     stateRoot: paths.stateRoot,
     identity: await currentLockIdentity(platform),
     readProcessIdentity: (pid) => readProcessIdentity(pid, platform),
+  };
+}
+
+export async function productionLockOptions(paths, platform = process.platform) {
+  return {
+    ...await lockOptions(paths, platform),
+    compactionThreshold: 8,
   };
 }
 
@@ -535,8 +592,10 @@ export async function productionPreflight({
   port,
   requirePort = true,
   platform = process.platform,
+  product = undefined,
   dependencies = {},
 } = {}) {
+  const profile = productProfile(product);
   if (platform === "win32") {
     const queryWindowsRuntime = dependencies.queryWindowsRuntime ?? ((input) =>
       queryWindowsRuntimeSnapshot({
@@ -552,21 +611,32 @@ export async function productionPreflight({
   const listMacProcesses = dependencies.listMacProcesses ?? listCodexProcesses;
   const validateMacPortOwner = dependencies.validateMacPortOwner ?? validatePortOwner;
   const assertMacPortFree = dependencies.assertMacPortFree ?? assertMacPortIsFree;
-  const app = await resolveMacApp({ platform });
-  const processes = await listMacProcesses({ app });
-  const candidates = requirePort
-    ? processes.filter((entry) => entry.cdpPort === port)
-    : processes;
+  const app = await resolveMacApp({ platform, product: profile.id });
+  const processes = await listMacProcesses({ app, product: profile.id });
+  // Codex 的调试端口写在命令行里，直接按参数筛；WorkBuddy 走环境变量看不到，
+  // 只能反过来问「谁在监听这个端口」，逐个候选做端口归属校验。
+  const ownsPort = async (entry) => validateMacPortOwner(port, publicProcess(entry), { platform });
+  let candidates;
+  if (!requirePort) {
+    candidates = processes;
+  } else if (profile.cdpPortVisibleInArgs) {
+    candidates = processes.filter((entry) => entry.cdpPort === port);
+  } else {
+    candidates = [];
+    for (const entry of processes) {
+      if (await ownsPort(entry)) candidates.push(entry);
+    }
+  }
   if ((requirePort && candidates.length !== 1) || (!requirePort && candidates.length > 1)) {
     const error = new Error(requirePort
-      ? `端口不属于目标 Codex：${port}`
-      : "无法唯一识别当前 Codex 进程");
+      ? `端口不属于目标 ${profile.label}：${port}`
+      : `无法唯一识别当前 ${profile.label} 进程`);
     error.code = requirePort ? "CDP_NOT_OWNED" : "CODEX_PROCESS_AMBIGUOUS";
     throw error;
   }
   const processIdentity = candidates.length === 0 ? null : publicProcess(candidates[0]);
   if (requirePort && !(await validateMacPortOwner(port, processIdentity, { platform }))) {
-    const error = new Error(`端口不属于目标 Codex：${port}`);
+    const error = new Error(`端口不属于目标 ${profile.label}：${port}`);
     error.code = "CDP_NOT_OWNED";
     throw error;
   }
@@ -585,19 +655,282 @@ export function createWindowsRuntimeProbe({ port, queryWindowsRuntime }) {
   if (typeof queryWindowsRuntime !== "function") {
     throw new Error("Windows controller runtime query is required");
   }
-  return async () => {
+  // 同一次 probe 结果可在紧随其后的 validatePortOwner 中单次复用，
+  // 避免主题保存临界路径连续冷启动两次 PowerShell runtime snapshot。
+  let reusable = null;
+  const probe = async () => {
     const snapshot = await queryWindowsRuntime({ port });
     if (Array.isArray(snapshot?.listeners) && snapshot.listeners.length === 0) {
       classifyWindowsPreflightSnapshot(snapshot, {
         port,
         requirePort: false,
       });
+      reusable = { process: null, portProven: false };
       return null;
     }
-    return classifyWindowsPreflightSnapshot(snapshot, {
+    const processIdentity = classifyWindowsPreflightSnapshot(snapshot, {
       port,
       requirePort: true,
     }).process;
+    reusable = { process: processIdentity, portProven: true };
+    return processIdentity;
+  };
+  probe.consumePortProof = (candidate) => {
+    const current = reusable;
+    reusable = null;
+    if (current === null || current.portProven !== true) return false;
+    return sameProcessIdentity(current.process, candidate);
+  };
+  // Healthy ticks probe again after renderer inspection and leave an unused
+  // proof. Discard it so a later validatePortOwner cannot accept a stale claim.
+  probe.discardPortProof = () => {
+    reusable = null;
+  };
+  return probe;
+}
+
+export function probeWindowsNativeProcessFromSnapshot(snapshot, { port } = {}) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error("Windows native probe port is invalid");
+  }
+  if (!Array.isArray(snapshot?.listeners)) {
+    throw new Error("Windows native probe snapshot is invalid");
+  }
+  // CDP 已在本机端口开放时，这不是“用户正常启动的原生 Codex”，不得触发 relaunch。
+  if (snapshot.listeners.length > 0) return null;
+  return classifyWindowsPreflightSnapshot(snapshot, {
+    port,
+    requirePort: false,
+  }).process;
+}
+
+export async function probeWindowsNativeProcess({ port, queryWindowsRuntime }) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error("Windows native probe port is invalid");
+  }
+  if (typeof queryWindowsRuntime !== "function") {
+    throw new Error("Windows native probe runtime query is required");
+  }
+  const snapshot = await queryWindowsRuntime({ port });
+  return probeWindowsNativeProcessFromSnapshot(snapshot, { port });
+}
+
+export async function spawnWindowsRestartIntoCdp({
+  port,
+  nativeProcess,
+  powershellPath = windowsPowerShellPath(),
+  scriptPath = join(repositoryRoot, "scripts", "windows", "lib", "restart-into-cdp.ps1"),
+  env = process.env,
+  spawnImpl = spawn,
+  timeoutMs = 120_000,
+}) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error("Windows restart-into-cdp port is invalid");
+  }
+  const processIdentity = publicProcess(nativeProcess);
+  if (typeof powershellPath !== "string" || powershellPath.length === 0) {
+    throw new Error("Windows restart-into-cdp PowerShell path is invalid");
+  }
+  if (typeof scriptPath !== "string" || !win32.isAbsolute(scriptPath)) {
+    throw new Error("Windows restart-into-cdp script path must be absolute");
+  }
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1_000 || timeoutMs > 300_000) {
+    throw new Error("Windows restart-into-cdp timeout is invalid");
+  }
+  const identityToken = env?.HEIGE_WINDOWS_APP_IDENTITY;
+  if (typeof identityToken !== "string" || identityToken.length === 0) {
+    throw new Error("Windows restart-into-cdp requires HEIGE_WINDOWS_APP_IDENTITY");
+  }
+  // 不可 detached：Store ActivateApplication 依赖当前交互会话；detached 子进程会静默失败且 stdio ignore 无日志。
+  // 控制器 await 本调用，同步跑完 Stop→Start-CodexWithCdp（通常十余秒）。
+  const child = spawnImpl(powershellPath, [
+    "-NoLogo",
+    "-NoProfile",
+    "-NonInteractive",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-File",
+    scriptPath,
+    "-Port",
+    String(port),
+    "-ExpectedPid",
+    String(processIdentity.pid),
+    "-ExpectedExecutablePath",
+    processIdentity.executablePath,
+    "-ExpectedStartedAt",
+    processIdentity.startedAt,
+  ], {
+    detached: false,
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+    env: {
+      ...isolatedWindowsPowerShellEnvironment(env),
+      HEIGE_WINDOWS_APP_IDENTITY: identityToken,
+    },
+  });
+  if (!child || (child.pid !== undefined && child.pid !== null && !Number.isSafeInteger(child.pid))) {
+    throw new Error("无法创建 Windows restart-into-cdp 进程");
+  }
+
+  const stdout = [];
+  const stderr = [];
+  if (child.stdout && typeof child.stdout.on === "function") {
+    child.stdout.on("data", (chunk) => stdout.push(Buffer.from(chunk)));
+  }
+  if (child.stderr && typeof child.stderr.on === "function") {
+    child.stderr.on("data", (chunk) => stderr.push(Buffer.from(chunk)));
+  }
+
+  const exitCode = await new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { child.kill(); } catch {}
+      reject(new Error(`Windows restart-into-cdp timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(code);
+    };
+    child.once("error", (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.once("exit", (code, signal) => {
+      if (signal) {
+        finish(1);
+        return;
+      }
+      finish(code ?? 1);
+    });
+  });
+
+  if (exitCode !== 0) {
+    const detail = Buffer.concat(stderr).toString("utf8").trim()
+      || Buffer.concat(stdout).toString("utf8").trim()
+      || `exit ${exitCode}`;
+    throw new Error(`Windows restart-into-cdp failed: ${detail.slice(0, 500)}`);
+  }
+  return { pid: child.pid ?? null, exitCode: 0 };
+}
+
+/**
+ * 后台 Node 启动时再清一次同 task/state 的兄弟进程，避免 Stop-ScheduledTask 留下的孤儿
+ * 与当前实例叠成多后台抢锁（LOCK_DISAPPEARED / LOCK_HELD）。
+ */
+export async function ensureSoleWindowsBackgroundController({
+  taskName,
+  stateDirectory,
+  excludePid = process.pid,
+  powershellPath = windowsPowerShellPath(),
+  scheduledTaskScriptPath = join(
+    repositoryRoot,
+    "scripts",
+    "windows",
+    "lib",
+    "scheduled-task.ps1",
+  ),
+  env = process.env,
+  execFileImpl = execFile,
+} = {}) {
+  if (typeof taskName !== "string" || taskName.length === 0) {
+    throw new Error("Windows background singleton requires a task name");
+  }
+  if (typeof stateDirectory !== "string" || !win32.isAbsolute(stateDirectory)) {
+    throw new Error("Windows background singleton state directory must be absolute");
+  }
+  if (!Number.isSafeInteger(excludePid) || excludePid <= 0) {
+    throw new Error("Windows background singleton excludePid is invalid");
+  }
+  if (typeof powershellPath !== "string" || powershellPath.length === 0) {
+    throw new Error("Windows background singleton PowerShell path is invalid");
+  }
+  if (typeof scheduledTaskScriptPath !== "string" || !win32.isAbsolute(scheduledTaskScriptPath)) {
+    throw new Error("Windows background singleton script path must be absolute");
+  }
+  // 用 -Command 点源脚本后调用，便于传 ExcludePid（保留本进程）。
+  const command = [
+    `$ErrorActionPreference = 'Stop'`,
+    `. '${scheduledTaskScriptPath.replace(/'/g, "''")}'`,
+    `Stop-HeiGeBackgroundControllerProcesses -TaskName '${taskName.replace(/'/g, "''")}' `,
+    `-StateDirectory '${stateDirectory.replace(/'/g, "''")}' -ExcludePid ${excludePid} `,
+    `| ConvertTo-Json -Compress`,
+  ].join("; ");
+  const { stdout } = await execFileImpl(powershellPath, [
+    "-NoLogo",
+    "-NoProfile",
+    "-NonInteractive",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-Command",
+    command,
+  ], {
+    env: isolatedWindowsPowerShellEnvironment(env),
+    windowsHide: true,
+    timeout: 30_000,
+    maxBuffer: 1024 * 1024,
+  });
+  const text = String(stdout ?? "").trim();
+  if (!text) return { stoppedCount: 0, stoppedPids: [] };
+  try {
+    const parsed = JSON.parse(text);
+    return {
+      stoppedCount: Number(parsed.StoppedCount) || 0,
+      stoppedPids: Array.isArray(parsed.StoppedPids)
+        ? parsed.StoppedPids.map((value) => Number(value)).filter((value) => Number.isSafeInteger(value))
+        : [],
+    };
+  } catch {
+    return { stoppedCount: 0, stoppedPids: [], raw: text.slice(0, 200) };
+  }
+}
+
+export function createControllerPortOwnerValidator({
+  platform,
+  port,
+  probe,
+  windowsProbe = null,
+  validatePortOwnerImpl = validatePortOwner,
+}) {
+  if (platform !== "win32" && platform !== "darwin") {
+    throw new Error(`不支持的平台：${platform}`);
+  }
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error("controller port is invalid");
+  }
+  if (typeof probe !== "function") {
+    throw new Error("controller process probe is required");
+  }
+  if (typeof validatePortOwnerImpl !== "function") {
+    throw new Error("controller port owner validator is required");
+  }
+
+  return async (candidate, { reuseCurrentProcessSnapshot = false } = {}) => {
+    if (platform === "win32") {
+      if (
+        typeof windowsProbe?.consumePortProof === "function" &&
+        windowsProbe.consumePortProof(candidate) === true
+      ) {
+        return true;
+      }
+      const current = await probe();
+      return sameProcessIdentity(current, candidate);
+    }
+
+    // A healthy tick supplies the process identity captured immediately before
+    // this check and performs another exact probe after renderer inspection.
+    // Reuse only in that bounded path; every mutation path still re-probes here.
+    if (reuseCurrentProcessSnapshot !== true) {
+      const current = await probe();
+      if (!sameProcessIdentity(current, candidate)) return false;
+    }
+    // The process snapshot proves identity, not socket ownership. Keep lsof.
+    return validatePortOwnerImpl(port, candidate, { platform });
   };
 }
 
@@ -617,13 +950,22 @@ function macosInstallFenceError(operation) {
   return error;
 }
 
+function isCanonicalAuthorizationPath(pathValue) {
+  if (typeof pathValue !== "string" || pathValue.includes("\0")) return false;
+  // 生产仅在 macOS；单测也可能在 Windows 上用本机绝对路径构造 journalPath。
+  if (posix.isAbsolute(pathValue) && posix.normalize(pathValue) === pathValue) return true;
+  return process.platform === "win32" &&
+    win32.isAbsolute(pathValue) &&
+    win32.normalize(pathValue) === pathValue;
+}
+
 export function parseMacosInstallAuthorization(value) {
   if (value === undefined) return null;
   let parsed;
   try {
     parsed = JSON.parse(value);
   } catch (cause) {
-    throw new Error("HEIGE_MACOS_INSTALL_AUTHORIZATION is not valid JSON", { cause });
+    throw new Error("macOS install authorization is not valid JSON", { cause });
   }
   const keys = [
     "expectedControlToken",
@@ -640,10 +982,7 @@ export function parseMacosInstallAuthorization(value) {
     parsed.role !== "macos-install-ready-foreground" ||
     typeof parsed.transactionId !== "string" ||
     !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(parsed.transactionId) ||
-    typeof parsed.journalPath !== "string" ||
-    !isAbsolute(parsed.journalPath) ||
-    normalize(parsed.journalPath) !== parsed.journalPath ||
-    parsed.journalPath.includes("\0") ||
+    !isCanonicalAuthorizationPath(parsed.journalPath) ||
     !Number.isSafeInteger(parsed.expectedRevision) ||
     parsed.expectedRevision < 0 ||
     typeof parsed.expectedControlToken !== "string" ||
@@ -652,7 +991,7 @@ export function parseMacosInstallAuthorization(value) {
     Buffer.from(parsed.expectedControlToken, "base64url").toString("base64url") !==
       parsed.expectedControlToken
   ) {
-    throw new Error("HEIGE_MACOS_INSTALL_AUTHORIZATION schema is invalid");
+    throw new Error("macOS install authorization schema is invalid");
   }
   return Object.freeze({ ...parsed });
 }
@@ -807,6 +1146,65 @@ export async function enforceLegacyMigrationFence({
   throw migrationFenceError(operation);
 }
 
+const PRODUCTION_LEASE_RETRY_DELAYS_MS = Object.freeze([
+  100, 200, 400, 800, 1600, 3200,
+]);
+const LOCK_HELD_ACTION_STARTED = Symbol("heige.lockHeldActionStarted");
+
+function sleep(milliseconds) {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+function isTransientLockAcquisitionError(error) {
+  try {
+    const code = error?.code;
+    // LOCK_HELD：他人持有；LOCK_MALFORMED：staging 尚未写完 owner.json；
+    // LOCK_PERMISSIONS：他人仍打开目录时 protect/heal 会失败，属瞬时争用而非永久 ACL 损坏；
+    // LOCK_DISAPPEARED：并发 cleanup/rename 让 staging 在两步之间消失，属瞬时竞态。
+    return (
+      code === "LOCK_HELD" ||
+      code === "LOCK_MALFORMED" ||
+      code === "LOCK_PERMISSIONS" ||
+      code === "LOCK_DISAPPEARED"
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Retry only while lock acquisition itself fails with LOCK_HELD / LOCK_MALFORMED / LOCK_PERMISSIONS.
+ * Once the protected action has started, failures fail closed without retry.
+ */
+export async function withLockHeldRetry(
+  run,
+  {
+    delaysMs = PRODUCTION_LEASE_RETRY_DELAYS_MS,
+    wait = sleep,
+  } = {},
+) {
+  if (typeof run !== "function") throw new TypeError("run must be a function");
+  if (!Array.isArray(delaysMs) || delaysMs.some((value) => !Number.isSafeInteger(value) || value < 0)) {
+    throw new TypeError("delaysMs must be an array of non-negative safe integers");
+  }
+  if (typeof wait !== "function") throw new TypeError("wait must be a function");
+
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await run();
+    } catch (error) {
+      if (
+        error?.[LOCK_HELD_ACTION_STARTED] === true ||
+        !isTransientLockAcquisitionError(error) ||
+        attempt >= delaysMs.length
+      ) {
+        throw error;
+      }
+      await wait(delaysMs[attempt]);
+    }
+  }
+}
+
 async function withProductionStateLease({
   paths,
   options,
@@ -817,33 +1215,44 @@ async function withProductionStateLease({
   backgroundIdentity = null,
   requestContext = {},
 }, action) {
-  return withOperationLock({ ...options, operation }, async (lease) => {
-    await enforceLegacyMigrationFence({
-      journalPath: legacyMigrationJournalPath(paths.stateRoot),
-      statePath: paths.statePath,
-      transitionPath: paths.transitionPath,
-      lease,
-      operation,
-      authorization,
-      startupHandshake,
-    });
-    await enforceMacosInstallFence({
-      journalPath: macosInstallJournalPath(paths.stateRoot),
-      statePath: paths.statePath,
-      transitionPath: paths.transitionPath,
-      lease,
-      operation,
-      authorization: installAuthorization,
-      startupHandshake,
-      backgroundIdentity,
-      requestContext,
-    });
-    return action(lease);
+  return withLockHeldRetry(async () => {
+    let actionStarted = false;
+    try {
+      return await withOperationLock({ ...options, operation }, async (lease) => {
+        await enforceLegacyMigrationFence({
+          journalPath: legacyMigrationJournalPath(paths.stateRoot),
+          statePath: paths.statePath,
+          transitionPath: paths.transitionPath,
+          lease,
+          operation,
+          authorization,
+          startupHandshake,
+        });
+        await enforceMacosInstallFence({
+          journalPath: macosInstallJournalPath(paths.stateRoot),
+          statePath: paths.statePath,
+          transitionPath: paths.transitionPath,
+          lease,
+          operation,
+          authorization: installAuthorization,
+          startupHandshake,
+          backgroundIdentity,
+          requestContext,
+        });
+        actionStarted = true;
+        return action(lease);
+      });
+    } catch (error) {
+      if (actionStarted && error && typeof error === "object") {
+        error[LOCK_HELD_ACTION_STARTED] = true;
+      }
+      throw error;
+    }
   });
 }
 
 async function ensureProductionState({ paths, themeId, process: processIdentity, keepUntilProcessExit }) {
-  const options = await lockOptions(paths);
+  const options = await productionLockOptions(paths);
   return withProductionStateLease({
     paths,
     options,
@@ -880,11 +1289,22 @@ async function ensureProductionState({ paths, themeId, process: processIdentity,
   });
 }
 
-async function themeBundle({ deps, roots, themeId }) {
+async function themeBundle({ deps, roots, themeId, userThemesRoot = null }) {
   const themes = await deps.listThemes({ roots });
   const selected = themes.find((theme) => theme.id === themeId);
   if (!selected) throw new Error(`找不到主题：${themeId}`);
+  const originFor = (themePath) => {
+    if (typeof userThemesRoot !== "string" || userThemesRoot.length === 0) return "bundled";
+    try {
+      const rel = relative(userThemesRoot, themePath);
+      if (rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))) return "user";
+    } catch {
+      return "bundled";
+    }
+    return "bundled";
+  };
   const loadedTheme = await deps.loadTheme(selected.path);
+  loadedTheme.origin = originFor(selected.path);
   const menuThemes = [];
   for (const theme of themes) {
     if (theme.id === themeId) {
@@ -892,7 +1312,9 @@ async function themeBundle({ deps, roots, themeId }) {
       continue;
     }
     try {
-      menuThemes.push(await deps.loadTheme(theme.path));
+      const loaded = await deps.loadTheme(theme.path);
+      loaded.origin = originFor(theme.path);
+      menuThemes.push(loaded);
     } catch {
       // 坏主题不进入菜单，也不阻断一个已经完整验证的目标主题。
     }
@@ -918,7 +1340,11 @@ async function runWindowsControllerAction({
   stateRoot,
   revision,
   transitionNonce,
+  env = process.env,
 }) {
+  const identityToken = typeof env?.HEIGE_WINDOWS_APP_IDENTITY === "string"
+    ? env.HEIGE_WINDOWS_APP_IDENTITY
+    : "";
   const args = [
     "-NoProfile",
     "-NonInteractive",
@@ -935,6 +1361,9 @@ async function runWindowsControllerAction({
     "-StateDirectory",
     stateRoot,
   ];
+  if (identityToken) {
+    args.push("-AppIdentityToken", identityToken);
+  }
   if (action === "start") {
     args.push(
       "-ExpectedRevision",
@@ -943,8 +1372,12 @@ async function runWindowsControllerAction({
       transitionNonce,
     );
   }
-  const { stdout } = await execFile(windowsPowerShellPath(), args, {
-    env: isolatedWindowsPowerShellEnvironment(),
+  const childEnv = {
+    ...isolatedWindowsPowerShellEnvironment(env),
+    ...(identityToken ? { HEIGE_WINDOWS_APP_IDENTITY: identityToken } : {}),
+  };
+  const { stdout } = await execFile(windowsPowerShellPath(env), args, {
+    env: childEnv,
   });
   const text = stdout.trim();
   if (text.length === 0) return {};
@@ -993,11 +1426,14 @@ export function createBackgroundReadinessVerifier({
     async verify({ revision, transitionNonce, handshakeRequest }) {
       verified = null;
       const notBefore = handshakeRequest?.notBefore;
+      // Windows 注册/拉起计划任务 + Node 冷启动 + 锁争用重试常超过 10s。
+      const timeoutMs = platform === "win32" ? 35_000 : 10_000;
       const observed = await wait({
         stateRoot,
         expected: expected({ revision, transitionNonce }),
         forbiddenPid,
         notBefore,
+        timeoutMs,
         readProcessIdentity: readIdentity,
       });
       const identity = observed.outcome === "ready" ? processIdentity(observed) : null;
@@ -1059,7 +1495,7 @@ export async function productionController({
     platform,
     platform === "win32" ? (taskName ?? WINDOWS_PRODUCTION_TASK) : taskName,
   );
-  const lock = await lockOptions(paths, platform);
+  const lock = await productionLockOptions(paths, platform);
   let deferredWindowsUnregister = false;
   const queryWindowsRuntime = deps.queryWindowsRuntime ?? ((input) =>
     queryWindowsRuntimeSnapshot({
@@ -1070,21 +1506,63 @@ export async function productionController({
   const probeWindows = platform === "win32"
     ? createWindowsRuntimeProbe({ port, queryWindowsRuntime })
     : null;
+  const profile = productProfile(deps.product);
+  // 端口在命令行里可见就按参数筛；WorkBuddy 走环境变量看不到，只能问 lsof「谁在监听」
+  const ownsCdpPort = async (entry) => (
+    profile.cdpPortVisibleInArgs
+      ? entry.cdpPort === port
+      : entry.cdpPort === null && await validatePortOwner(port, publicProcess(entry), { platform })
+  );
+  let lastKnownCdpPid = null;
   const probe = async () => {
     if (platform === "win32") return probeWindows();
-    const app = await resolveCodexApp({ platform });
-    const candidates = (await listCodexProcesses({ app })).filter((entry) => entry.cdpPort === port);
+    const app = await resolveCodexApp({ platform, product: profile.id });
+    // 快速路径：上次确认的 pid 仍指向同一 CDP 进程时，用单行 ps 代替全表扫描。
+    // lstart+命令行双重校验由 parseCodexProcessTable 完成，身份漂移则落回全表。
+    if (lastKnownCdpPid !== null) {
+      try {
+        const { stdout } = await execFile("/bin/ps", ["-p", String(lastKnownCdpPid), "-o", "pid=,lstart=,command="]);
+        const rows = parseCodexProcessTable(stdout, app, { product: profile.id })
+          .filter((entry) => entry.pid === lastKnownCdpPid);
+        const hit = [];
+        for (const entry of rows) {
+          if (await ownsCdpPort(entry)) hit.push(entry);
+        }
+        if (hit.length === 1) return publicProcess(hit[0]);
+      } catch {}
+      lastKnownCdpPid = null;
+    }
+    const processes = await listCodexProcesses({ app, product: profile.id });
+    const candidates = [];
+    for (const entry of processes) {
+      if (await ownsCdpPort(entry)) candidates.push(entry);
+    }
     if (candidates.length === 0) return null;
-    if (candidates.length !== 1) throw new Error("Codex 进程身份不唯一");
+    if (candidates.length !== 1) throw new Error(`${profile.label} 进程身份不唯一`);
+    lastKnownCdpPid = candidates[0].pid;
     return publicProcess(candidates[0]);
   };
+  const controllerPortOwnerValidator = createControllerPortOwnerValidator({
+    platform,
+    port,
+    probe,
+    windowsProbe: probeWindows,
+  });
   // 用户正常启动的 Codex 不带任何 CDP 端口，这正是常驻要接管的那一个。
   const probeNative = async () => {
-    const app = await resolveCodexApp({ platform });
-    const candidates = (await listCodexProcesses({ app }))
-      .filter((entry) => entry.cdpPort === null);
+    const app = await resolveCodexApp({ platform, product: profile.id });
+    const processes = await listCodexProcesses({ app, product: profile.id });
+    const candidates = [];
+    for (const entry of processes) {
+      // 「原生」= 完全没开调试端口的实例。命令行看得见端口就直接判 null；
+      // 看不见的（WorkBuddy）只能用「不监听我们这个端口」近似，别退化成「端口不等于 port」
+      const native = profile.cdpPortVisibleInArgs
+        ? entry.cdpPort === null
+        : !(await validatePortOwner(port, publicProcess(entry), { platform }));
+      if (native) candidates.push(entry);
+    }
     if (candidates.length === 0) return null;
-    if (candidates.length !== 1) throw new Error("Codex 原生进程身份不唯一");
+    if (candidates.length !== 1) throw new Error(`${profile.label} 原生进程身份不唯一`);
     return publicProcess(candidates[0]);
   };
   if (preflight?.process !== undefined && preflight.process !== null) {
@@ -1094,6 +1572,8 @@ export async function productionController({
     }
   }
   const initial = await readStudioState(paths.statePath);
+  const currentVersion = await deps.readCurrentPackageVersion();
+  const checkForUpdate = deps.createCachedUpdateChecker({ currentVersion });
   const logger = createStudioLogger({
     path: paths.logPath,
     token: initial?.controlToken ?? "",
@@ -1105,8 +1585,19 @@ export async function productionController({
   });
   return createSkinController({
     backgroundProcess: background,
+    supportsControlChannel: profile.supportsControlChannel,
     allowInternalPersistenceEnable:
       migrationAuthorization !== null || installAuthorization !== null,
+    currentVersion,
+    checkForUpdate,
+    deliverUpdateCheckResult: (payload) => deps.deliverUpdateCheckResult({
+      port,
+      ...payload,
+    }),
+    deliverThemeSelectionResult: (payload) => deps.deliverThemeSelectionResult({
+      port,
+      ...payload,
+    }),
     statePath: paths.statePath,
     sessionPath: paths.sessionPath,
     transitionPath: paths.transitionPath,
@@ -1121,7 +1612,8 @@ export async function productionController({
       requestContext: context,
     }, action),
     probeCurrentProcess: probe,
-    // Windows 的重启必须走 scripts/windows 包装器，这条直连生命周期路径只在 macOS 成立。
+    // 常驻开启后，用户正常启动的 Codex 不带 CDP；后台控制器必须把它拉回调试模式再注入。
+    // macOS 走 lifecycle-helper；Windows 走 PowerShell Stop/Start-CodexWithCdp（附着等待，非 detached）。
     ...(platform === "darwin"
       ? {
         probeNativeProcess: probeNative,
@@ -1141,35 +1633,68 @@ export async function productionController({
           });
         },
       }
+      : platform === "win32"
+      ? {
+        probeNativeProcess: () => probeWindowsNativeProcess({
+          port,
+          queryWindowsRuntime,
+        }),
+        restartIntoCdp: async ({ process: nativeProcess }) => spawnWindowsRestartIntoCdp({
+          port,
+          nativeProcess,
+          powershellPath: windowsPowerShellPath(),
+        }),
+      }
       : {}),
-    validatePortOwner: async (candidate) => {
-      const current = await probe();
-      if (!sameProcessIdentity(current, candidate)) return false;
-      if (platform === "win32") return true;
-      return validatePortOwner(port, candidate, { platform });
-    },
+    validatePortOwner: controllerPortOwnerValidator,
+    ...(typeof probeWindows?.discardPortProof === "function"
+      ? { discardPortProof: () => probeWindows.discardPortProof() }
+      : {}),
     inspectSkin: (options = {}) => deps.skinStatus({
       port,
       includeControlRequest: options?.purpose === "renderer-control-request",
     }),
     validateThemeSelection: async (themeId) => {
       try {
-        await themeBundle({ deps, roots, themeId });
+        const resolve = deps.resolveAndLoadTheme ?? resolveAndLoadTheme;
+        await resolve({ roots, id: themeId });
         return true;
       } catch {
         return false;
       }
+    },
+    createUserThemeFromBytes: async ({ bytes, extension, name, colors, commit }) => {
+      const create = deps.createSingleImageThemeFromBytes ?? createSingleImageThemeFromBytes;
+      return create({
+        bytes,
+        extension,
+        name,
+        storeRoot: paths.userThemesRoot,
+        commit,
+        ...(colors === undefined ? {} : { colors }),
+      });
+    },
+    removeUserTheme: async ({ id, commit }) => {
+      const remove = deps.removeUserThemeFromStore ?? removeUserThemeFromStore;
+      return remove({ storeRoot: paths.userThemesRoot, id, commit });
     },
     injectSkin: async ({ themeId, control, targetIds, preferStored: requestPreference }) => {
       const state = await readStudioState(paths.statePath);
       const effectiveThemeId = themeId === NATIVE_THEME_ID
         ? state?.lastNonNativeThemeId ?? DEFAULT_THEME_ID
         : themeId;
-      const bundle = await themeBundle({ deps, roots, themeId: effectiveThemeId });
+      const bundle = await themeBundle({
+        deps,
+        roots,
+        themeId: effectiveThemeId,
+        userThemesRoot: paths.userThemesRoot,
+      });
       return deps.applySkin({
         loadedTheme: bundle.loadedTheme,
         themes: bundle.menuThemes,
+        activeId: themeId === NATIVE_THEME_ID ? null : effectiveThemeId,
         port,
+        currentVersion,
         preferStored: requestPreference ?? injectionPreferStored,
         control,
         targetIds,
@@ -1287,6 +1812,22 @@ export async function productionController({
   });
 }
 
+/** 空闲健康巡检 10s；relaunch/注入/修复等交互跟随时 1s，避免 CDP 兜底最坏等一整拍。 */
+export function controllerTickWaitMs(previousResult) {
+  if (previousResult?.interactive === true) return 1_000;
+  const action = previousResult?.action;
+  if (
+    action === "relaunch" ||
+    action === "wait-for-app" ||
+    action === "inject" ||
+    action === "repair" ||
+    action === "paused"
+  ) {
+    return 1_000;
+  }
+  return 10_000;
+}
+
 export async function runControllerProcess(controller, {
   once = false,
   ephemeralRuntime = false,
@@ -1297,6 +1838,7 @@ export async function runControllerProcess(controller, {
   publishHandshake = publishBackgroundHandshake,
   readCurrentIdentity,
   wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
+  ensureSoleWindowsBackground = ensureSoleWindowsBackgroundController,
 } = {}) {
   if (startupHandshake !== null && backgroundRuntime !== null) {
     throw new Error("background controller cannot combine inline and one-shot handshake requests");
@@ -1311,6 +1853,17 @@ export async function runControllerProcess(controller, {
       backgroundRuntime.backgroundIdentity.length === 0
     ) {
       throw new Error("background runtime identity is invalid");
+    }
+    if (backgroundRuntime.platform === "win32") {
+      try {
+        await ensureSoleWindowsBackground({
+          taskName: backgroundRuntime.backgroundIdentity,
+          stateDirectory: paths.stateRoot,
+          excludePid: process.pid,
+        });
+      } catch {
+        // 清兄弟失败不应阻断握手；后续锁重试仍可吸收瞬时争用。
+      }
     }
     activeHandshake = await claimStartRequest({
       stateRoot: paths.stateRoot,
@@ -1360,16 +1913,15 @@ export async function runControllerProcess(controller, {
     }
   }
   const handoffEphemeral = async (current) => {
-    let handedOff;
-    try {
-      handedOff = await controller.setPersistence({
-        expectedRevision: current.revision,
-        enabled: true,
-      });
-      await new Promise((resolve) => setImmediate(resolve));
-    } finally {
-      await controller.stop();
+    const handedOff = await controller.setPersistence({
+      expectedRevision: current.revision,
+      enabled: true,
+    });
+    if (handedOff?.persistenceEnabled !== true) {
+      throw new Error("ephemeral handoff did not confirm background persistence");
     }
+    await new Promise((resolve) => setImmediate(resolve));
+    await controller.stop();
     return {
       action: "handoff",
       mode: current.mode,
@@ -1377,23 +1929,41 @@ export async function runControllerProcess(controller, {
       revision: handedOff.revision,
     };
   };
-  if (ephemeralRuntime && result?.persistenceEnabled === true) {
-    return handoffEphemeral(result);
-  }
+  const pendingEnableJournal = async () => {
+    if (typeof controller.pendingTransition !== "function") return false;
+    try {
+      return await controller.pendingTransition() !== null;
+    } catch {
+      return false;
+    }
+  };
+  const tryHandoffEphemeral = async (current) => {
+    if (!ephemeralRuntime || current?.persistenceEnabled !== true) return null;
+    if (current.action === "error" || current.action === "unregister") return null;
+    if (await pendingEnableJournal()) return null;
+    try {
+      return await handoffEphemeral(current);
+    } catch {
+      // 常驻后台没起来时，会话控制器必须留下，否则主题中心 HTTP/CDP 都会空转超时。
+      return null;
+    }
+  };
+  const handedOffAtStart = await tryHandoffEphemeral(result);
+  if (handedOffAtStart !== null) return handedOffAtStart;
   if (once || result.action === "unregister" || result.action === "error") {
     await controller.stop();
     return result;
   }
   while (true) {
-    await wait(1000);
+    // 空闲健康巡检保持 10s；交互态（relaunch/注入/CDP 兜底）用 1s，与健康税解耦。
+    await wait(controllerTickWaitMs(result));
     result = await controller.tick();
     if (result.action === "unregister" || result.action === "handoff") {
       await controller.stop();
       return result;
     }
-    if (ephemeralRuntime && result.persistenceEnabled === true) {
-      return handoffEphemeral(result);
-    }
+    const handedOff = await tryHandoffEphemeral(result);
+    if (handedOff !== null) return handedOff;
   }
 }
 
@@ -1401,8 +1971,14 @@ export async function waitForAppliedSkin({
   deps,
   port,
   themeId,
-  attempts = 80,
+  // Store/cold-start Codex can take >20s before the main renderer answers CDP.
+  attempts = 160,
   wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
+  progress = (message) => {
+    try {
+      process.stderr.write(`${message}\n`);
+    } catch {}
+  },
 }) {
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     try {
@@ -1423,9 +1999,52 @@ export async function waitForAppliedSkin({
         return true;
       }
     } catch {}
+    if (attempt === 0 || (attempt + 1) % 20 === 0) {
+      progress(
+        `确认：仍在等待皮肤生效… ${attempt + 1}/${attempts}（无需点击）`,
+      );
+    }
     await wait(250);
   }
   throw new Error("ephemeral controller 未确认皮肤已应用");
+}
+
+async function spawnWindowsSessionController({ nodePath, args }) {
+  const powershell = windowsPowerShellPath();
+  const identityToken = typeof process.env.HEIGE_WINDOWS_APP_IDENTITY === "string"
+    ? process.env.HEIGE_WINDOWS_APP_IDENTITY
+    : "";
+  const { stdout } = await execFile(powershell, [
+    "-NoProfile",
+    "-NonInteractive",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-File",
+    join(repositoryRoot, "scripts", "windows", "start-session-controller.ps1"),
+    "-FilePath",
+    nodePath,
+    "-ArgumentsJson",
+    JSON.stringify(args),
+  ], {
+    env: {
+      ...isolatedWindowsPowerShellEnvironment(),
+      ...(identityToken ? { HEIGE_WINDOWS_APP_IDENTITY: identityToken } : {}),
+    },
+    timeout: 30_000,
+    windowsHide: true,
+  });
+  const text = String(stdout).trim();
+  if (text.length === 0) throw new Error("Windows session controller 未返回 PID");
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (cause) {
+    throw new Error("Windows session controller 返回了无效 JSON", { cause });
+  }
+  if (!Number.isSafeInteger(parsed?.Pid) || parsed.Pid <= 0) {
+    throw new Error("Windows session controller PID 无效");
+  }
+  return parsed;
 }
 
 async function productionRegisterEphemeral({ deps, paths, port, preflight, themeId }) {
@@ -1435,14 +2054,42 @@ async function productionRegisterEphemeral({ deps, paths, port, preflight, theme
     process: preflight.process,
     keepUntilProcessExit: true,
   });
-  const child = spawn(process.execPath, [
+  // 注入实际由这个子进程完成，产品必须跟着传下去，否则子进程按 Codex 认窗口、认路径。
+  // Codex 走默认值不加参数：它的 ephemeral 命令行是被真机验收当身份指纹核对的，一字不能动。
+  const profile = productProfile(deps.product);
+  // 没有控制通道的宿主：注完就退。常驻着反而会跟用户抢——用户在主题中心点了新主题，
+  // 页面里换好了，但没有回程通道告诉 controller，下一次健康巡检就把它按 state 里的旧主题改回去。
+  const oneShot = !profile.supportsControlChannel;
+  const controllerArgs = [
     fileURLToPath(import.meta.url),
     "controller",
     "--ephemeral",
     "--port",
     String(port),
-  ], { detached: true, stdio: "ignore" });
-  child.unref();
+    ...(profile.id === DEFAULT_PRODUCT_ID ? [] : ["--app", profile.id]),
+    ...(oneShot ? ["--once"] : []),
+  ];
+  if (process.platform === "win32") {
+    try {
+      await spawnWindowsSessionController({
+        nodePath: process.execPath,
+        args: controllerArgs,
+      });
+    } catch {
+      const child = spawn(process.execPath, controllerArgs, {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      child.unref();
+    }
+  } else {
+    const child = spawn(process.execPath, controllerArgs, {
+      detached: true,
+      stdio: "ignore",
+    });
+    child.unref();
+  }
   await waitForAppliedSkin({ deps, port, themeId });
   return { mode: "active" };
 }
@@ -1491,6 +2138,9 @@ async function productionRestartDetached({
         nodePath: preflight.nodePath,
         port,
         themeId: afterLaunch.themeId,
+        ...(afterLaunch.command === "launcher-apply"
+          ? { launcherVersion: afterLaunch.launcherVersion }
+          : {}),
       },
   });
   return spawnDetachedLifecycle({
@@ -1817,7 +2467,7 @@ export async function migrateLegacyLifecycle({
 }
 
 async function productionMigrateLegacy({ deps, paths, roots, port }) {
-  const stateLock = await lockOptions(paths);
+  const stateLock = await productionLockOptions(paths);
   const coordinatorStateRoot = join(paths.stateRoot, "legacy-migration-operation");
   const coordinatorLock = {
     ...stateLock,
@@ -1994,7 +2644,7 @@ async function productionInspectBackground({
 }
 
 async function productionOfflineDisable({ paths, platform, port, expectedRevision, taskName }) {
-  const stateLock = await lockOptions(paths, platform);
+  const stateLock = await productionLockOptions(paths, platform);
   return offlineDisablePersistence({
     statePath: paths.statePath,
     sessionPath: paths.sessionPath,
@@ -2046,10 +2696,19 @@ function defaults(overrides, {
   platform = process.platform,
   taskName,
   installAuthorization = null,
+  product = undefined,
 } = {}) {
-  const paths = overrides.paths ?? selectedPaths ?? resolveStudioPaths({ platform });
+  const profile = productProfile(product);
+  const paths = overrides.paths ?? selectedPaths ?? resolveStudioPaths({ platform, product: profile.id });
+  // 注入层的产品在这里一次性绑定，各命令不用自己传，测试注入的 overrides 仍然优先
+  const boundToProduct = (fn) => (input) => fn({ ...input, product: profile.id });
   const bundledThemesRoot = join(repositoryRoot, "themes");
   const roots = [bundledThemesRoot, paths.userThemesRoot];
+  const launcherLogger = createStudioLogger({
+    path: join(paths.stateRoot, "launcher.log"),
+    maxBytes: 256 * 1024,
+    backups: 2,
+  });
   const queryWindowsRuntime = overrides.queryWindowsRuntime ?? ((input) =>
     queryWindowsRuntimeSnapshot({
       ...input,
@@ -2066,19 +2725,35 @@ function defaults(overrides, {
     nodeVersion: process.versions.node,
     loadTheme,
     listThemes,
+    resolveAndLoadTheme,
     createSingleImageTheme,
     installPet,
-    applySkin,
-    removeSkin,
-    skinStatus,
+    product: profile.id,
+    applySkin: boundToProduct(applySkin),
+    removeSkin: boundToProduct(removeSkin),
+    skinStatus: boundToProduct(skinStatus),
+    deliverUpdateCheckResult: boundToProduct(deliverUpdateCheckResult),
+    deliverThemeSelectionResult: boundToProduct(deliverThemeSelectionResult),
+    readCurrentPackageVersion,
+    createCachedUpdateChecker,
     readState: () => readStudioState(paths.statePath),
     preflightLifecycle: (input) => productionPreflight({
       ...input,
       platform,
+      product: profile.id,
       dependencies: { queryWindowsRuntime },
     }),
     queryWindowsRuntime,
     chooseThemeInputs: productionChooseThemeInputs,
+    ensureLauncherOperationLock: (input) => ensureMacosLauncherOperationLock({
+      ...input,
+      paths,
+    }),
+    logLauncherError: (error) => launcherLogger.error("launcher.apply", error),
+    logLauncherRecovery: (result) => launcherLogger.warn(
+      "launcher.lock-recovered",
+      `backup=${result.backupPath ?? "unknown"} themes=${result.restoredThemes ?? 0}`,
+    ),
   };
   const merged = { ...base, ...overrides };
   merged.roots = [merged.bundledThemesRoot, merged.userThemesRoot];
@@ -2142,22 +2817,42 @@ async function preflightWithNativeFallback(deps, input) {
   }
 }
 
-async function applySelectedTheme({ deps, roots, command, port, preferStored, themeId }) {
+async function applySelectedTheme({
+  deps,
+  roots,
+  command,
+  port,
+  preferStored,
+  themeId,
+  forceRestart = false,
+  launcherVersion = null,
+}) {
   const bundle = await themeBundle({ deps, roots, themeId });
-  const { preflight, restartRequired } = await preflightWithNativeFallback(deps, {
+  const fallback = await preflightWithNativeFallback(deps, {
     command,
     port,
     themeId,
   });
+  const preflight = fallback.preflight;
+  // 强制重启是合成器卡死（整窗低帧率）等疑难场景的恢复入口：
+  // 健康 CDP 会话下 apply 幂等不重启进程，救不了这种病，必须先退出再拉起。
+  const restartRequired = forceRestart || fallback.restartRequired;
   const before = await deps.readState();
   if (restartRequired) {
     assertDirectLifecycleRestartSupported(deps.platform, command);
+    const continuationCommand = command === "launcher-apply" || command === "launcher-repair"
+      ? "launcher-apply"
+      : "apply";
     const queued = await deps.restartDetached({
       launchMode: "cdp",
       port,
       preflight,
       themeId,
-      afterLaunch: { command: "apply", themeId },
+      afterLaunch: {
+        command: continuationCommand,
+        themeId,
+        ...(continuationCommand === "launcher-apply" ? { launcherVersion } : {}),
+      },
     });
     return {
       mode: "restarting",
@@ -2189,12 +2884,26 @@ async function withStoppedController(controller, action) {
 
 export async function runCli(argv, overrides = {}) {
   const { args, command, positionals } = parseInvocation(argv);
+  const productId = productFrom(args.app);
+  const profile = productProfile(productId);
+  // 常驻的开关按钮由 renderer 回调控制服务器完成，而控制服务器的来源校验只认 app://-。
+  // WorkBuddy 的 renderer 是 file://，跨源请求带的是 Origin: null，放行它等于削弱 CSRF 防线，
+  // 所以这一版明确拒绝常驻，而不是悄悄降级。
+  // controller 不在拒绝之列：apply 的注入本身就是靠 ephemeral controller 干的，
+  // 它只是不起控制服务（见 products.mjs 的 supportsControlChannel）。
+  if (!profile.supportsControlChannel && command === "set-persistence") {
+    throw new Error(`${profile.label} 这一版只支持一次性皮肤（apply / enable-skin / restore），暂不支持常驻`);
+  }
   const selectedControllerPlatform = command === "controller"
     ? controllerPlatform(args.platform)
-    : process.platform;
+    : (overrides.platform ?? process.platform);
+  // 安装授权只经 stdin 管道传递（--install-authorization-stdin），
+  // 不再走环境变量：同用户进程可用 ps eww / proc_pidinfo 读到 env。
   const installAuthorization = command === "controller"
     ? null
-    : parseMacosInstallAuthorization(process.env.HEIGE_MACOS_INSTALL_AUTHORIZATION);
+    : parseMacosInstallAuthorization(
+      args["install-authorization-stdin"] === true ? readFileSync(0, "utf8") : undefined,
+    );
   if (
     installAuthorization !== null &&
     (
@@ -2219,6 +2928,7 @@ export async function runCli(argv, overrides = {}) {
       platform: selectedControllerPlatform,
       stateDirectory: args["state-directory"],
       taskName: selectedTaskName,
+      product: productId,
     })
     : testContext?.paths;
   const deps = defaults(overrides, {
@@ -2226,6 +2936,7 @@ export async function runCli(argv, overrides = {}) {
     platform: selectedControllerPlatform,
     taskName: selectedTaskName,
     installAuthorization,
+    product: productId,
   });
   if (command === "help") {
     return {
@@ -2233,14 +2944,18 @@ export async function runCli(argv, overrides = {}) {
       lifecycleContract: deps.platform === "win32"
         ? "Windows 生命周期请使用 scripts/windows/apply.ps1 或 scripts/windows/apply.bat、" +
           "scripts/windows/enable-skin.ps1 或 scripts/windows/enable-skin.bat、" +
-          "scripts/windows/pause.ps1、scripts/windows/resume.ps1，以及 " +
-          "scripts/windows/restore.ps1 或 scripts/windows/restore.bat"
+          "scripts/windows/pause.ps1、scripts/windows/resume.ps1、" +
+          "scripts/windows/restore.ps1 或 scripts/windows/restore.bat，" +
+          "scripts/windows/close-codex.ps1 或 scripts/windows/close-codex.bat，以及 " +
+          "scripts/windows/enable-loopback.ps1 或 scripts/windows/enable-loopback.bat；完整卸载请使用 " +
+          "scripts/windows/uninstall.ps1 或 scripts/windows/uninstall.bat"
         : "macOS 生命周期请优先使用 scripts 下对应的 .command 稳定入口",
       commands: [
         "list",
         "create --image PATH --name NAME",
         "customize [--image PATH --name NAME]",
         "apply [--theme ID] [--port 9341]",
+        "launcher-state --app codex|workbuddy",
         "enable-skin [--theme ID] [--port 9341]",
         "set-persistence false [--revision N]",
         "pause",
@@ -2249,6 +2964,7 @@ export async function runCli(argv, overrides = {}) {
         "controller",
         "status",
         "doctor",
+        "compat [--port 9341] [--json]",
         "install-pet [--source PATH]",
       ],
     };
@@ -2256,6 +2972,20 @@ export async function runCli(argv, overrides = {}) {
   assertNodeVersion(deps.nodeVersion);
   const roots = deps.roots;
 
+  if (command === "launcher-state") {
+    const [discovery, studioState, themes] = await Promise.all([
+      (deps.discoverCodex ?? discoverCodex)({ product: productId }),
+      deps.readState(),
+      deps.listThemes({ roots }),
+    ]);
+    return buildLauncherPanelState({
+      profile,
+      discovery,
+      studioState,
+      themes,
+      defaultThemeId: DEFAULT_THEME_ID,
+    });
+  }
   if (command === "list") return deps.listThemes({ roots });
   if (command === "create") {
     if (!args.image) throw new Error("create 需要 --image");
@@ -2284,7 +3014,7 @@ export async function runCli(argv, overrides = {}) {
       deps,
       roots,
       command: "customize",
-      port: portFrom(args.port),
+      port: portFrom(args.port, profile.defaultCdpPort),
       preferStored: false,
       themeId: created.id,
     });
@@ -2296,7 +3026,7 @@ export async function runCli(argv, overrides = {}) {
       ? await deps.readState()
       : null;
     const themeId = args.theme ?? stored?.lastNonNativeThemeId ?? DEFAULT_THEME_ID;
-    const port = portFrom(args.port);
+    const port = portFrom(args.port, profile.defaultCdpPort);
     return applySelectedTheme({
       deps,
       roots,
@@ -2304,12 +3034,60 @@ export async function runCli(argv, overrides = {}) {
       port,
       preferStored,
       themeId,
+      forceRestart: Boolean(args.restart),
     });
+  }
+  if (["launcher-apply", "launcher-close", "launcher-repair"].includes(command)) {
+    try {
+      if (selectedControllerPlatform !== "darwin") {
+        throw new Error(`${command} 只支持 macOS 桌面产品`);
+      }
+      if (typeof args["launcher-version"] !== "string") {
+        throw new Error(`${command} 缺少 --launcher-version`);
+      }
+      const currentVersion = await deps.readCurrentPackageVersion();
+      if (args["launcher-version"] !== currentVersion) {
+        throw new Error(
+          `启动器版本 ${args["launcher-version"]} 与稳定运行时 ${currentVersion} 不匹配，请重新运行安装器`,
+        );
+      }
+      const port = portFrom(args.port, profile.defaultCdpPort);
+      const lockHealth = await deps.ensureLauncherOperationLock({ port });
+      if (lockHealth?.recovered === true) {
+        await deps.logLauncherRecovery(lockHealth).catch(() => false);
+      }
+      if (command === "launcher-close") {
+        let preflight;
+        try {
+          preflight = await deps.preflightLifecycle({ command, port, requirePort: true });
+        } catch (error) {
+          if (error?.code === "CDP_NOT_OWNED") return { mode: "closed" };
+          throw error;
+        }
+        const controller = await lifecycleController(deps, { port, preflight });
+        return await withStoppedController(controller, () => controller.pause());
+      }
+      const stored = args.theme === undefined ? await deps.readState() : null;
+      const themeId = args.theme ?? stored?.lastNonNativeThemeId ?? DEFAULT_THEME_ID;
+      return await applySelectedTheme({
+        deps,
+        roots,
+        command,
+        port,
+        preferStored: true,
+        themeId,
+        forceRestart: command === "launcher-repair",
+        launcherVersion: currentVersion,
+      });
+    } catch (error) {
+      await deps.logLauncherError(error).catch(() => false);
+      throw error;
+    }
   }
   if (command === "enable-skin") {
     const stored = args.theme === undefined ? await deps.readState() : null;
     const themeId = args.theme ?? stored?.lastNonNativeThemeId ?? DEFAULT_THEME_ID;
-    const port = portFrom(args.port);
+    const port = portFrom(args.port, profile.defaultCdpPort);
     return applySelectedTheme({
       deps,
       roots,
@@ -2324,7 +3102,7 @@ export async function runCli(argv, overrides = {}) {
     if (enabled && installAuthorization === null) {
       throw new Error("常驻只能在 Codex 顶部菜单的「皮肤常驻」开关中开启；此命令仅支持 false");
     }
-    const port = portFrom(args.port);
+    const port = portFrom(args.port, profile.defaultCdpPort);
     const state = await deps.readState();
     if (state === null) {
       if (enabled) throw new Error("状态文件不存在，请先运行 apply");
@@ -2350,7 +3128,7 @@ export async function runCli(argv, overrides = {}) {
     }));
   }
   if (command === "restore") {
-    const port = portFrom(args.port);
+    const port = portFrom(args.port, profile.defaultCdpPort);
     const { preflight, restartRequired } = await preflightWithNativeFallback(deps, {
       command,
       port,
@@ -2369,7 +3147,7 @@ export async function runCli(argv, overrides = {}) {
     return result;
   }
   if (command === "pause" || command === "resume") {
-    const port = portFrom(args.port);
+    const port = portFrom(args.port, profile.defaultCdpPort);
     const preflight = await deps.preflightLifecycle({ command, port, requirePort: true });
     const controller = await lifecycleController(deps, { port, preflight });
     const result = await withStoppedController(controller, () => controller[command]());
@@ -2379,7 +3157,7 @@ export async function runCli(argv, overrides = {}) {
     if (args.background && args.ephemeral) {
       throw new Error("controller cannot be both background and ephemeral");
     }
-    const port = portFrom(args.port);
+    const port = portFrom(args.port, profile.defaultCdpPort);
     const startupHandshake = null;
     const ephemeralLease = args.ephemeral
       ? await acquireEphemeralControllerLease(deps.paths, selectedControllerPlatform)
@@ -2415,7 +3193,28 @@ export async function runCli(argv, overrides = {}) {
       await ephemeralLease?.release();
     }
   }
-  if (command === "status") return deps.skinStatus({ port: portFrom(args.port) });
+  if (command === "compat") {
+    if (productId !== "codex") throw new Error("compat 目前只支持 Codex 的皮肤锚点");
+    const port = portFrom(args.port ?? process.env.HEIGE_CODEX_SKIN_PORT, profile.defaultCdpPort);
+    return (deps.runCompat ?? runCompat)({
+      port,
+      deps: {
+        ...deps.compatDeps,
+        readVersion: deps.compatDeps?.readVersion ?? (async () => {
+          const app = selectedControllerPlatform === "win32"
+            ? (await deps.queryWindowsRuntime({ port })).app
+            : await (deps.resolveCodexApp ?? resolveCodexApp)({ product: productId });
+          return readCodexVersion({
+            platform: selectedControllerPlatform,
+            appPath: app.appPath,
+            executablePath: app.executablePath,
+            packageFullName: app.packageFullName,
+          });
+        }),
+      },
+    });
+  }
+  if (command === "status") return deps.skinStatus({ port: portFrom(args.port, profile.defaultCdpPort) });
   if (command === "install-pet") {
     return deps.installPet({
       sourceRoot: args.source ?? join(repositoryRoot, "custom-pet/miku-future"),
@@ -2423,7 +3222,7 @@ export async function runCli(argv, overrides = {}) {
     });
   }
   if (command === "doctor") {
-    const selectedPort = portFrom(args.port);
+    const selectedPort = portFrom(args.port, profile.defaultCdpPort);
     if (selectedControllerPlatform === "win32") {
       const snapshot = validateWindowsRuntimeSnapshot(
         await deps.queryWindowsRuntime({ port: selectedPort }),
@@ -2440,12 +3239,49 @@ export async function runCli(argv, overrides = {}) {
           port: selectedPort,
           requirePort: true,
         });
+      const processRunning = (offline?.process ?? exact?.process ?? null) !== null;
+      const usingRuntimeFixture = deps.env?.HEIGE_TEST_WINDOWS_RUNTIME_FIXTURE !== undefined
+        || process.env.HEIGE_TEST_WINDOWS_RUNTIME_FIXTURE !== undefined;
+      let processHasDebugFlag = exact !== null;
+      let portOpen = exact !== null;
+      let portBrowser = null;
+      let appVersion = null;
+      if (!usingRuntimeFixture || typeof deps.runtimeDiagnostics === "function") {
+        const runtimeDiag = await (deps.runtimeDiagnostics ?? runtimeDiagnostics)({
+          platform: "win32",
+          port: selectedPort,
+          product: productId,
+          env: deps.env,
+          exec: deps.exec,
+          fetchImpl: deps.fetchImpl,
+        });
+        processHasDebugFlag = runtimeDiag.processHasDebugFlag;
+        portOpen = runtimeDiag.portOpen;
+        portBrowser = runtimeDiag.portBrowser;
+        appVersion = runtimeDiag.appVersion;
+      }
+      const store = snapshot.app.kind === "StoreAumid" || snapshot.app.kind === "StoreAlias";
+      let loopbackExempt = null;
+      if (store && typeof snapshot.app.aumid === "string") {
+        const bang = snapshot.app.aumid.lastIndexOf("!");
+        const packageFamilyName = bang > 0 ? snapshot.app.aumid.slice(0, bang) : snapshot.app.aumid;
+        loopbackExempt = await (deps.queryWindowsLoopbackExempt ?? queryWindowsLoopbackExempt)({
+          packageFamilyName,
+          env: deps.env ?? process.env,
+        });
+      }
+      const loopbackIsolated = Boolean(
+        store && processRunning && processHasDebugFlag && !portOpen && loopbackExempt !== true,
+      );
       const runtime = {
-        appVersion: null,
-        processRunning: (offline?.process ?? exact?.process ?? null) !== null,
-        processHasDebugFlag: exact !== null,
-        portOpen: exact !== null,
-        portBrowser: null,
+        appVersion,
+        processRunning,
+        processHasDebugFlag,
+        portOpen,
+        portBrowser,
+        loopbackExempt,
+        loopbackIsolated,
+        listenerCount: snapshot.listeners.length,
       };
       return {
         platform: "win32",
@@ -2457,18 +3293,23 @@ export async function runCli(argv, overrides = {}) {
         cdpPort: selectedPort,
         ...runtime,
         diagnosis: classifyInjection(runtime),
+        compatHint: "发现背景异常时可运行 node src/cli.mjs compat 巡检。",
       };
     }
-    const discovery = await (deps.discoverCodex ?? discoverCodex)();
+    const discovery = await (deps.discoverCodex ?? discoverCodex)({ product: productId });
     const runtime = await (deps.runtimeDiagnostics ?? runtimeDiagnostics)({
       appPath: discovery.app,
       port: selectedPort,
+      product: productId,
     });
     return {
       ...discovery,
+      product: productId,
+      productName: profile.appDisplayName,
       cdpPort: selectedPort,
       ...runtime,
-      diagnosis: classifyInjection(runtime),
+      diagnosis: classifyInjection(runtime, { product: productId }),
+      compatHint: "发现背景异常时可运行 node src/cli.mjs compat 巡检。",
     };
   }
   throw new Error(`未知命令：${command}`);
@@ -2485,11 +3326,23 @@ function isMainEntry() {
   return pathToFileURL(real).href === import.meta.url;
 }
 
-if (isMainEntry()) {
-  runCli(process.argv.slice(2))
-    .then((result) => process.stdout.write(`${JSON.stringify(result, null, 2)}\n`))
-    .catch((error) => {
-      process.stderr.write(`HeiGe Codex Skin Studio：${error.message}\n`);
-      process.exitCode = 1;
-    });
+// 与主入口共用输出和退出码逻辑，测试可注入 fake CDP 而不连接真实应用。
+export async function executeCli(argv, overrides = {}, io = process) {
+  try {
+    const result = await runCli(argv, overrides);
+    const compat = argv[0] === "compat";
+    io.stdout.write(compat && !argv.includes("--json")
+      ? formatCompatReport(result) + "\n"
+      : JSON.stringify(result, null, 2) + "\n");
+    if (compat && !result.ok) io.exitCode = 1;
+  } catch (error) {
+    if (argv[0] === "compat" && argv.includes("--json")) {
+      io.stdout.write(JSON.stringify({ ok: false, codexVersion: null, timestamp: new Date().toISOString(), error: error.message }) + "\n");
+    } else {
+      io.stderr.write(`HeiGe Codex Skin Studio：${error.message}\n`);
+    }
+    io.exitCode = 1;
+  }
 }
+
+if (isMainEntry()) await executeCli(process.argv.slice(2));

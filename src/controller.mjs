@@ -1,6 +1,9 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 
-import { CODEX_RENDERER_ORIGIN, NATIVE_THEME_ID } from "./constants.mjs";
+import { ThemeCommitOutcomeUnknownError } from "./theme-store.mjs";
+
+import { CODEX_RENDERER_ORIGIN, DEFAULT_THEME_ID, NATIVE_THEME_ID } from "./constants.mjs";
 import { sameProcessIdentity } from "./codex-app.mjs";
 import { withOperationLock } from "./operation-lock.mjs";
 import {
@@ -21,6 +24,7 @@ const MENU_REQUEST_ID = /^[a-f0-9]{32}$/;
 const THEME_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const LOCAL_CUSTOM_THEME_ID = "custom-upload";
 const MAX_RELAUNCH_ATTEMPTS = 3;
+const LEASE_RETRY_DELAYS_MS = Object.freeze([20, 40, 80, 160, 320, 500]);
 const ACTIONS = new Set([
   "idle",
   "inject",
@@ -93,8 +97,7 @@ function normalizedRendererControlRequest(status) {
     !isRecord(request) ||
     request.schemaVersion !== 1 ||
     typeof request.requestId !== "string" ||
-    !MENU_REQUEST_ID.test(request.requestId) ||
-    request.expectedRevision !== status.revision
+    !MENU_REQUEST_ID.test(request.requestId)
   ) return undefined;
   if (request.action === "set-persistence") {
     if (
@@ -108,6 +111,7 @@ function normalizedRendererControlRequest(status) {
       ]) ||
       typeof request.capability !== "string" ||
       !CONTROL_TOKEN.test(request.capability) ||
+      request.expectedRevision !== status.revision ||
       typeof request.persistenceEnabled !== "boolean"
     ) return undefined;
     return { ...request };
@@ -124,6 +128,7 @@ function normalizedRendererControlRequest(status) {
       ]) ||
       typeof request.capability !== "string" ||
       !CONTROL_TOKEN.test(request.capability) ||
+      request.expectedRevision !== status.revision ||
       !(
         request.themeId === NATIVE_THEME_ID ||
         (
@@ -132,6 +137,74 @@ function normalizedRendererControlRequest(status) {
           THEME_ID.test(request.themeId)
         )
       )
+    ) return undefined;
+    return { ...request };
+  }
+  if (request.action === "publish-user-theme") {
+    const withColors = hasExactKeys(request, [
+      "action",
+      "capability",
+      "colors",
+      "expectedRevision",
+      "image",
+      "name",
+      "requestId",
+      "schemaVersion",
+    ]);
+    const withoutColors = hasExactKeys(request, [
+      "action",
+      "capability",
+      "expectedRevision",
+      "image",
+      "name",
+      "requestId",
+      "schemaVersion",
+    ]);
+    if (!withColors && !withoutColors) return undefined;
+    if (
+      typeof request.capability !== "string" ||
+      !CONTROL_TOKEN.test(request.capability) ||
+      request.expectedRevision !== status.revision ||
+      typeof request.name !== "string" ||
+      request.name.trim().length < 1 ||
+      request.name.trim().length > 80 ||
+      typeof request.image !== "string" ||
+      request.image.length < 32
+    ) return undefined;
+    return { ...request, name: request.name.trim() };
+  }
+  if (request.action === "delete-user-theme") {
+    if (
+      !hasExactKeys(request, [
+        "action",
+        "capability",
+        "expectedRevision",
+        "requestId",
+        "schemaVersion",
+        "themeId",
+      ]) ||
+      typeof request.capability !== "string" ||
+      !CONTROL_TOKEN.test(request.capability) ||
+      request.expectedRevision !== status.revision ||
+      typeof request.themeId !== "string" ||
+      request.themeId === LOCAL_CUSTOM_THEME_ID ||
+      request.themeId === NATIVE_THEME_ID ||
+      !THEME_ID.test(request.themeId)
+    ) return undefined;
+    return { ...request };
+  }
+  if (request.action === "check-update") {
+    if (
+      !hasExactKeys(request, [
+        "action",
+        "capability",
+        "generation",
+        "requestId",
+        "schemaVersion",
+      ]) ||
+      typeof request.capability !== "string" ||
+      !CONTROL_TOKEN.test(request.capability) ||
+      request.generation !== status.generation
     ) return undefined;
     return { ...request };
   }
@@ -235,6 +308,49 @@ function noopLogger() {
   });
 }
 
+function sleep(milliseconds) {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+function isLockHeld(error) {
+  try {
+    return error?.code === "LOCK_HELD";
+  } catch {
+    return false;
+  }
+}
+
+function serializeLeaseOperations(withLease) {
+  const acquire = requireFunction(withLease, "withLease");
+  let tail = Promise.resolve();
+  return async (operation, action, context) => {
+    const previous = tail;
+    let release;
+    tail = new Promise((resolve) => { release = resolve; });
+    await previous;
+    try {
+      for (let attempt = 0; ; attempt += 1) {
+        let actionStarted = false;
+        try {
+          return await acquire(operation, (lease) => {
+            actionStarted = true;
+            return action(lease);
+          }, context);
+        } catch (error) {
+          if (
+            actionStarted ||
+            !isLockHeld(error) ||
+            attempt >= LEASE_RETRY_DELAYS_MS.length
+          ) throw error;
+          await sleep(LEASE_RETRY_DELAYS_MS[attempt]);
+        }
+      }
+    } finally {
+      release();
+    }
+  };
+}
+
 function normalizedDependencies(input) {
   if (!isRecord(input)) throw new Error("controller dependencies are required");
   const readState = input.readState ?? (() => readStudioState(input.statePath));
@@ -270,9 +386,10 @@ function normalizedDependencies(input) {
       );
     }
   }
+  withLease = serializeLeaseOperations(withLease);
 
   return Object.freeze({
-    withLease: requireFunction(withLease, "withLease"),
+    withLease,
     readState: requireFunction(readState, "readState"),
     readSession: requireFunction(readSession, "readSession"),
     readTransition: requireFunction(readTransition, "readTransition"),
@@ -289,10 +406,19 @@ function normalizedDependencies(input) {
       ? null
       : requireFunction(input.restartIntoCdp, "restartIntoCdp"),
     validatePortOwner: requireFunction(input.validatePortOwner, "validatePortOwner"),
+    discardPortProof: input.discardPortProof === undefined
+      ? null
+      : requireFunction(input.discardPortProof, "discardPortProof"),
     inspectSkin: input.inspectSkin,
     validateThemeSelection: input.validateThemeSelection === undefined
       ? async () => false
       : requireFunction(input.validateThemeSelection, "validateThemeSelection"),
+    createUserThemeFromBytes: input.createUserThemeFromBytes === undefined
+      ? null
+      : requireFunction(input.createUserThemeFromBytes, "createUserThemeFromBytes"),
+    removeUserTheme: input.removeUserTheme === undefined
+      ? null
+      : requireFunction(input.removeUserTheme, "removeUserTheme"),
     injectSkin: requireFunction(input.injectSkin, "injectSkin"),
     removeSkin: requireFunction(input.removeSkin, "removeSkin"),
     startControlServer: input.startControlServer ?? startLoopbackControlServer,
@@ -309,12 +435,26 @@ function normalizedDependencies(input) {
       "verifyBackgroundHandshake",
     ),
     backgroundProcess: input.backgroundProcess === true,
+    // 宿主 renderer 够不到本机控制服务时传 false：不起服务，菜单退回纯本地切换。
+    // 缺省 true，任何没显式传的老路径行为不变。
+    supportsControlChannel: input.supportsControlChannel !== false,
     allowInternalPersistenceEnable: input.allowInternalPersistenceEnable === true,
     newTransitionNonce: input.newTransitionNonce ?? randomUUID,
     fault: input.fault ?? (async () => {}),
     logger: input.logger ?? noopLogger(),
+    observe: input.observe ?? (async () => {}),
     launcherName: input.launcherName ?? "HeiGe 皮肤启动器",
     controlPort: input.controlPort ?? 0,
+    currentVersion: input.currentVersion ?? "0.0.0",
+    checkForUpdate: input.checkForUpdate ?? (async () => {
+      throw new Error("update checker is unavailable");
+    }),
+    deliverUpdateCheckResult: input.deliverUpdateCheckResult ?? (async () => {
+      throw new Error("update result delivery is unavailable");
+    }),
+    deliverThemeSelectionResult: input.deliverThemeSelectionResult ?? (async () => {
+      throw new Error("theme result delivery is unavailable");
+    }),
   });
 }
 
@@ -416,17 +556,32 @@ function rendererStatusIsHealthy(value, state) {
     const menu = value.menu;
     const persistenceEnabled = value.persistenceEnabled;
     const revision = value.revision;
+    const themeTransitionPending = value.themeTransitionPending === true;
     if (
       installed !== true ||
       typeof generation !== "string" ||
       !RENDERER_GENERATION.test(generation) ||
       menu !== true ||
-      persistenceEnabled !== state.persistenceEnabled ||
-      revision !== state.revision
+      persistenceEnabled !== state.persistenceEnabled
     ) {
       return false;
     }
-    if (mode === "active" && themeId === LOCAL_CUSTOM_THEME_ID) return true;
+    // 主题切换提交中：乐观 themeId 已变、revision 尚未追上，禁止因此 reinject 拆掉主题中心。
+    if (themeTransitionPending) {
+      if (state.selectedThemeId === NATIVE_THEME_ID) {
+        return mode === "native" ||
+          themeId === null ||
+          themeId === NATIVE_THEME_ID ||
+          typeof themeId === "string";
+      }
+      return mode === "active" && (
+        themeId === state.selectedThemeId ||
+        (typeof themeId === "string" && themeId.length > 0)
+      );
+    }
+    if (revision !== state.revision) {
+      return false;
+    }
     if (state.selectedThemeId === NATIVE_THEME_ID) {
       return mode === "native" &&
         (themeId === null || themeId === NATIVE_THEME_ID);
@@ -533,6 +688,21 @@ async function safeLog(logger, level, event, value) {
   } catch {}
 }
 
+async function safeObserve(observer, event, value) {
+  if (typeof observer !== "function") return;
+  try {
+    await observer(event, value);
+  } catch {}
+}
+
+function normalizeThemeRequestId(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string" || !MENU_REQUEST_ID.test(value)) {
+    throw new Error("theme requestId is invalid");
+  }
+  return value;
+}
+
 export function createSkinController(input) {
   const deps = normalizedDependencies(input);
   let server = null;
@@ -540,6 +710,9 @@ export function createSkinController(input) {
   let lastKnownState = null;
   let consecutiveFailures = 0;
   let handoffRequested = false;
+  // requestId -> { promise, settled, joinedOnly, result?, error? }
+  const themeCommitRegistry = new Map();
+  const THEME_COMMIT_RETENTION_MS = 30_000;
 
   const probeProcess = async () => normalizeProcessProbe(await deps.probeCurrentProcess());
 
@@ -578,8 +751,11 @@ export function createSkinController(input) {
     }
   };
 
-  const assertPortOwner = async (processIdentity) => {
-    if (processIdentity === null || await deps.validatePortOwner(processIdentity) !== true) {
+  const assertPortOwner = async (processIdentity, options) => {
+    if (
+      processIdentity === null ||
+      await deps.validatePortOwner(processIdentity, options) !== true
+    ) {
       throw new Error("CDP port is not owned by the exact Codex process");
     }
   };
@@ -595,9 +771,13 @@ export function createSkinController(input) {
   let setPersistenceFromRenderer;
   let setThemeSelectionPublic;
   let setThemeSelectionFromRenderer;
+  let publishUserThemePublic;
+  let deleteUserThemePublic;
   let processRendererRequest;
 
   const ensureServer = async (state) => {
+    // 不支持控制通道的宿主：不起服务，control 传 null，菜单自动降级成本地切换
+    if (!deps.supportsControlChannel) return { started: false, control: null };
     const started = server === null;
     if (server === null) {
       server = await deps.startControlServer({
@@ -606,6 +786,8 @@ export function createSkinController(input) {
         readState: deps.readState,
         setPersistence: (request) => setPersistenceFromMenu(request),
         setThemeSelection: (request) => setThemeSelectionPublic(request),
+        publishUserTheme: (request) => publishUserThemePublic(request),
+        deleteUserTheme: (request) => deleteUserThemePublic(request),
         onPersistenceResponseFinished: (state) => {
           if (!deps.backgroundProcess && state?.persistenceEnabled === true) {
             handoffRequested = true;
@@ -945,6 +1127,100 @@ export function createSkinController(input) {
       : undefined);
   };
 
+  const sameSnapshotValue = (left, right) => (
+    JSON.stringify(left) === JSON.stringify(right)
+  );
+
+  const healthyTickSnapshot = async () => {
+    if (server === null || typeof deps.inspectSkin !== "function") return null;
+    try {
+      const before = {
+        state: validateControlState(await deps.readState()),
+        session: await deps.readSession(),
+        transition: await deps.readTransition(),
+        process: await probeProcess(),
+      };
+      const expectedMode = before.state.selectedThemeId === NATIVE_THEME_ID
+        ? "native"
+        : "active";
+      const sessionMatches = isRecord(before.session) &&
+        before.session.mode === expectedMode &&
+        sameProcessIdentity(before.session.process, before.process) &&
+        (
+          expectedMode === "native"
+            ? before.session.activeThemeId === null
+            : before.session.activeThemeId === before.state.selectedThemeId
+        );
+      // Codex CSP 会拦 renderer→本机 HTTP，菜单删除/发布只能靠 CDP。
+      // 即使 session 尚未完全对齐（apply 后 keepUntilProcessExit / 身份过渡），
+      // 只要进程与端口可用，也必须先抽干 controlRequest，否则会一直等到超时。
+      // 常驻握手的 transition journal 不得挡住主题/用户主题 CDP；只推迟 set-persistence。
+      if (before.process === null) return null;
+
+      await assertPortOwner(before.process, {
+        reuseCurrentProcessSnapshot: true,
+      });
+      const observedHealth = await deps.inspectSkin({
+        purpose: "renderer-control-request",
+        expected: {
+          themeId: before.state.selectedThemeId,
+          mode: expectedMode,
+          persistenceEnabled: before.state.persistenceEnabled,
+          revision: before.state.revision,
+        },
+        process: before.process,
+      });
+      let sawControlRequest = false;
+      if (typeof processRendererRequest === "function") {
+        const request = pendingRendererControlRequest(observedHealth);
+        if (request !== null) {
+          const blockPersistence = before.transition !== null &&
+            request.action === "set-persistence";
+          if (!blockPersistence) {
+            sawControlRequest = true;
+            const handled = await processRendererRequest(request);
+            if (handled !== null) {
+              return isRecord(handled)
+                ? { ...handled, interactive: true }
+                : handled;
+            }
+          }
+        }
+      }
+      if (before.transition !== null) return null;
+      if (!sessionMatches) return null;
+      const stableSession = before.state.persistenceEnabled === true
+        ? before.session.keepUntilProcessExit === false
+        : before.session.keepUntilProcessExit === true;
+      if (!stableSession) return null;
+      const health = analyzeRendererHealth(observedHealth, before.state);
+      if (health.repairTargets?.length !== 0) return null;
+
+      const after = {
+        state: validateControlState(await deps.readState()),
+        session: await deps.readSession(),
+        transition: await deps.readTransition(),
+        process: await probeProcess(),
+      };
+      if (!sameSnapshotValue(before, after)) return null;
+
+      lastKnownState = before.state;
+      consecutiveFailures = 0;
+      return result("idle", expectedMode, before.state, {
+        consecutiveFailures,
+        ...(sawControlRequest ? { interactive: true } : {}),
+        ...(health.selective ? { healthyTargets: health.healthyTargets } : {}),
+      });
+    } catch {
+      return null;
+    } finally {
+      // Drop any unused Windows port proof left by the trailing process probe.
+      if (typeof deps.discardPortProof === "function") {
+        try { deps.discardPortProof(); } catch {}
+      }
+    }
+  };
+
   const runSafe = async (
     operation,
     action,
@@ -977,21 +1253,8 @@ export function createSkinController(input) {
       const mode = lastKnownState?.selectedThemeId === NATIVE_THEME_ID ? "native" : "active";
       return result("handoff", mode, lastKnownState);
     }
-    if (
-      typeof deps.inspectSkin === "function" &&
-      typeof processRendererRequest === "function"
-    ) {
-      let request = null;
-      try {
-        request = pendingRendererControlRequest(await deps.inspectSkin({
-          purpose: "renderer-control-request",
-        }));
-      } catch {}
-      if (request !== null) {
-        const handled = await processRendererRequest(request);
-        if (handled !== null) return handled;
-      }
-    }
+    const healthy = await healthyTickSnapshot();
+    if (healthy !== null) return healthy;
     return runSafe(
       "controller:tick",
       (lease) => reconcile({ lease, includeHealthCount: true }),
@@ -1242,11 +1505,37 @@ export function createSkinController(input) {
     rendererCapability: request.capability,
   });
 
-  const setThemeSelection = async ({
+  const commitThemeState = async (state, mutate, lease) => {
+    const intended = { ...mutate(structuredClone(state)), revision: state.revision + 1 };
+    try {
+      return validateControlState(await deps.compareAndUpdate({
+        expectedRevision: state.revision,
+        mutate: () => intended,
+      }, lease));
+    } catch (error) {
+      // CAS can rename state.json successfully and then fail its fsync or
+      // Windows verification. Determine the authoritative outcome while the
+      // same lease still excludes competing writers, before rolling back files.
+      let observed;
+      try {
+        observed = validateControlState(await deps.readState());
+      } catch (readError) {
+        throw new ThemeCommitOutcomeUnknownError(new AggregateError([error, readError]));
+      }
+      if (isDeepStrictEqual(observed, intended)) {
+        await safeLog(deps.logger, "warn", "theme_state_commit_recovered", error);
+        return observed;
+      }
+      if (isDeepStrictEqual(observed, state)) throw error;
+      throw new ThemeCommitOutcomeUnknownError(error);
+    }
+  };
+
+  const executeThemeSelection = async ({
     expectedRevision,
     themeId,
     signal,
-  } = {}, { rendererCapability = null } = {}) => {
+  } = {}, { rendererCapability = null, lease: heldLease = null } = {}) => {
     if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
       throw new Error("expectedRevision must be a non-negative safe integer");
     }
@@ -1261,9 +1550,19 @@ export function createSkinController(input) {
       throw new Error("themeId is invalid");
     }
     if (signal?.aborted) throw signal.reason ?? new Error("theme selection request aborted");
-    return deps.withLease("controller:set-theme-selection", async (lease) => {
+    const startedAt = performance.now();
+    const mark = (label, from) => {
+      void safeObserve(deps.observe, "theme_selection_phase", {
+        phase: label,
+        elapsedMs: Math.round(performance.now() - from),
+      });
+    };
+    const commitSelection = async (lease) => {
+      const leaseAt = performance.now();
+      mark("lease", startedAt);
       const state = validateControlState(await deps.readState());
       lastKnownState = state;
+      mark("read_state", leaseAt);
       if (
         rendererCapability !== null &&
         !sameControlCapability(rendererCapability, state.controlToken)
@@ -1276,20 +1575,25 @@ export function createSkinController(input) {
         `state revision is ${state.revision}`,
         state,
       );
+      const runtimeAt = performance.now();
       const processIdentity = await probeProcess();
       await assertPortOwner(processIdentity);
+      mark("runtime", runtimeAt);
+      const themeAt = performance.now();
       if (themeId !== NATIVE_THEME_ID && await deps.validateThemeSelection(themeId) !== true) {
         throw new Error("theme selection is not installed or valid");
       }
-      const updated = validateControlState(await deps.compareAndUpdate({
-        expectedRevision,
-        mutate: (current) => ({
-          ...current,
-          selectedThemeId: themeId,
-          ...(themeId === NATIVE_THEME_ID ? {} : { lastNonNativeThemeId: themeId }),
-        }),
-      }, lease));
+      mark("theme_validation", themeAt);
+      const stateAt = performance.now();
+      if (signal?.aborted) throw signal.reason ?? new Error("theme selection request aborted");
+      const updated = await commitThemeState(state, (current) => ({
+        ...current,
+        selectedThemeId: themeId,
+        ...(themeId === NATIVE_THEME_ID ? {} : { lastNonNativeThemeId: themeId }),
+      }), lease);
       lastKnownState = updated;
+      mark("state_write", stateAt);
+      const sessionAt = performance.now();
       const session = sessionForState(updated, processIdentity, {
         keepUntilProcessExit: !updated.persistenceEnabled,
       });
@@ -1299,16 +1603,224 @@ export function createSkinController(input) {
         // Studio state is authoritative. Reconciliation repairs this derived cache.
         await safeLog(deps.logger, "warn", "theme_session_cache_write_failed", error);
       }
+      mark("session_write", sessionAt);
+      void safeObserve(deps.observe, "theme_selection_phase", {
+        phase: "total",
+        elapsedMs: Math.round(performance.now() - startedAt),
+      });
+      await safeLog(deps.logger, "info", "theme_selection_committed", {
+        revision: updated.revision,
+        elapsedMs: Math.round(performance.now() - startedAt),
+      });
       return publicThemeState(updated);
-    });
+    };
+    return heldLease === null
+      ? deps.withLease("controller:set-theme-selection", commitSelection)
+      : commitSelection(heldLease);
   };
+
+  const withThemeCommit = async (id, action) => {
+    const requestId = normalizeThemeRequestId(id);
+    if (requestId === null) return action();
+    const existing = themeCommitRegistry.get(requestId);
+    if (existing !== undefined) {
+      existing.joinedOnly = true;
+      return existing.promise;
+    }
+    const entry = {
+      settled: false,
+      joinedOnly: false,
+      result: null,
+      error: null,
+      promise: null,
+    };
+    entry.promise = (async () => {
+      try {
+        const value = await action();
+        entry.result = value;
+        return value;
+      } catch (error) {
+        entry.error = error;
+        throw error;
+      } finally {
+        entry.settled = true;
+        setTimeout(() => {
+          if (themeCommitRegistry.get(requestId) === entry) {
+            themeCommitRegistry.delete(requestId);
+          }
+        }, THEME_COMMIT_RETENTION_MS).unref?.();
+      }
+    })();
+    themeCommitRegistry.set(requestId, entry);
+    return entry.promise;
+  };
+  const setThemeSelection = (request = {}, options = {}) => withThemeCommit(
+    request.requestId, () => executeThemeSelection(request, options),
+  );
   setThemeSelectionPublic = (request) => setThemeSelection(request);
   setThemeSelectionFromRenderer = (request) => setThemeSelection(request, {
     rendererCapability: request.capability,
   });
 
+  const parsePublishImage = (image) => {
+    if (typeof image !== "string") return null;
+    const match = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=\s]+)$/.exec(image);
+    if (match === null) return null;
+    let bytes;
+    try {
+      bytes = Buffer.from(match[2].replace(/\s+/g, ""), "base64");
+    } catch {
+      return null;
+    }
+    if (bytes.byteLength < 1) return null;
+    const extension = match[1] === "image/png"
+      ? ".png"
+      : match[1] === "image/webp"
+        ? ".webp"
+        : ".jpg";
+    return { bytes, extension };
+  };
+
+  const executePublishUserTheme = async ({
+    expectedRevision,
+    name,
+    imageBytes,
+    extension,
+    colors,
+    requestId,
+    signal,
+  } = {}) => {
+    if (typeof deps.createUserThemeFromBytes !== "function") {
+      throw new Error("user theme publishing is unavailable");
+    }
+    if (signal?.aborted) throw signal.reason ?? new Error("user theme publish aborted");
+    if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
+      throw new Error("expectedRevision must be a non-negative safe integer");
+    }
+    return deps.withLease("controller:publish-user-theme", async (lease) => {
+      const state = validateControlState(await deps.readState());
+      if (state.revision !== expectedRevision) throw new ControllerTransitionError(
+        "REVISION_CONFLICT", `state revision is ${state.revision}`, state,
+      );
+      let result;
+      await deps.createUserThemeFromBytes({
+        bytes: imageBytes, extension, name,
+        ...(colors === undefined ? {} : { colors }),
+        commit: async (created) => {
+          result = await executeThemeSelection({
+            expectedRevision, themeId: created.id, signal,
+          }, { lease });
+        },
+      });
+      return result;
+    });
+  };
+
+  const executeDeleteUserTheme = async ({
+    expectedRevision,
+    themeId,
+    requestId,
+    signal,
+  } = {}) => {
+    if (typeof deps.removeUserTheme !== "function") {
+      throw new Error("user theme deletion is unavailable");
+    }
+    if (signal?.aborted) throw signal.reason ?? new Error("user theme delete aborted");
+    if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
+      throw new Error("expectedRevision must be a non-negative safe integer");
+    }
+    if (
+      typeof themeId !== "string" ||
+      themeId === LOCAL_CUSTOM_THEME_ID ||
+      themeId === NATIVE_THEME_ID ||
+      !THEME_ID.test(themeId)
+    ) {
+      throw new Error("themeId is invalid");
+    }
+    return deps.withLease("controller:delete-user-theme", async (lease) => {
+      const state = validateControlState(await deps.readState());
+      lastKnownState = state;
+      if (state.revision !== expectedRevision) throw new ControllerTransitionError(
+        "REVISION_CONFLICT", `state revision is ${state.revision}`, state,
+      );
+      let fallback = null;
+      let replacement = null;
+      if (state.selectedThemeId === themeId) {
+        fallback = state.lastNonNativeThemeId !== themeId
+          && await deps.validateThemeSelection(state.lastNonNativeThemeId) === true
+          ? state.lastNonNativeThemeId : DEFAULT_THEME_ID;
+        if (await deps.validateThemeSelection(fallback) !== true) {
+          throw new Error("no fallback theme available after delete");
+        }
+      } else if (state.lastNonNativeThemeId === themeId) {
+        replacement = state.selectedThemeId === NATIVE_THEME_ID
+          ? DEFAULT_THEME_ID : state.selectedThemeId;
+        if (await deps.validateThemeSelection(replacement) !== true) {
+          throw new Error("no replacement lastNonNative theme after delete");
+        }
+      }
+      let result = publicThemeState(state);
+      await deps.removeUserTheme({ id: themeId, commit: async () => {
+        if (signal?.aborted) throw signal.reason ?? new Error("user theme delete aborted");
+        if (fallback !== null) {
+          result = await executeThemeSelection({
+            expectedRevision, themeId: fallback, signal,
+          }, { lease });
+        } else if (replacement !== null) {
+          const updated = await commitThemeState(state, (current) => ({
+            ...current, lastNonNativeThemeId: replacement,
+          }), lease);
+          lastKnownState = updated;
+          result = publicThemeState(updated);
+        }
+      }});
+      // Refresh is derived work after commit. Its failure must not undo deletion.
+      try {
+        await reconcile({ lease, includeHealthCount: true, forceRepair: true, preferStored: false });
+      } catch (error) {
+        await safeLog(deps.logger, "warn", "user_theme_delete_refresh_failed", error);
+      }
+      return result;
+    });
+  };
+
+  const publishUserTheme = (request = {}) => withThemeCommit(
+    request.requestId, () => executePublishUserTheme(request),
+  );
+  const deleteUserTheme = (request = {}) => withThemeCommit(
+    request.requestId, () => executeDeleteUserTheme(request),
+  );
+  publishUserThemePublic = (request) => publishUserTheme(request);
+  deleteUserThemePublic = (request) => deleteUserTheme(request);
+
   processRendererRequest = async (request) => {
     try {
+      if (request.action === "check-update") {
+        const state = validateControlState(await deps.readState());
+        lastKnownState = state;
+        if (!sameControlCapability(request.capability, state.controlToken)) {
+          throw new Error("renderer control capability is invalid");
+        }
+        let updateResult;
+        try {
+          updateResult = await deps.checkForUpdate();
+        } catch {
+          updateResult = {
+            status: "error",
+            currentVersion: deps.currentVersion,
+          };
+        }
+        await deps.deliverUpdateCheckResult({
+          generation: request.generation,
+          requestId: request.requestId,
+          result: updateResult,
+        });
+        return result(
+          "idle",
+          state.selectedThemeId === NATIVE_THEME_ID ? "native" : "active",
+          state,
+        );
+      }
       if (request.action === "set-persistence") {
         await setPersistenceFromRenderer({
           expectedRevision: request.expectedRevision,
@@ -1322,12 +1834,74 @@ export function createSkinController(input) {
           const mode = lastKnownState?.selectedThemeId === NATIVE_THEME_ID ? "native" : "active";
           return result("handoff", mode, lastKnownState);
         }
-      } else {
-        await setThemeSelectionFromRenderer({
+      } else if (request.action === "set-theme") {
+        // 与 HTTP 共用 requestId 时只加入已有提交（不再次 CAS/主题校验/进程探测），
+        // 提交成功后立刻 ACK 面板，避免 reinject 较慢时 兜底超时误报「未保存」。
+        const updated = await setThemeSelectionFromRenderer({
           expectedRevision: request.expectedRevision,
           themeId: request.themeId,
           capability: request.capability,
+          requestId: request.requestId,
         });
+        try {
+          await deps.deliverThemeSelectionResult({
+            requestId: request.requestId,
+            themeId: updated.selectedThemeId,
+            revision: updated.revision,
+            persistenceEnabled: updated.persistenceEnabled,
+          });
+        } catch (error) {
+          await safeLog(deps.logger, "warn", "theme_selection_ack_failed", error);
+        }
+      } else if (request.action === "publish-user-theme") {
+        const parsed = parsePublishImage(request.image);
+        if (parsed === null) throw new Error("publish-user-theme image is invalid");
+        if (
+          request.capability !== undefined &&
+          !sameControlCapability(request.capability, (await deps.readState()).controlToken)
+        ) {
+          throw new Error("renderer control capability is invalid");
+        }
+        const updated = await publishUserTheme({
+          expectedRevision: request.expectedRevision,
+          name: request.name,
+          imageBytes: parsed.bytes,
+          extension: parsed.extension,
+          ...(request.colors === undefined ? {} : { colors: request.colors }),
+          requestId: request.requestId,
+        });
+        try {
+          await deps.deliverThemeSelectionResult({
+            requestId: request.requestId,
+            themeId: updated.selectedThemeId,
+            revision: updated.revision,
+            persistenceEnabled: updated.persistenceEnabled,
+          });
+        } catch (error) {
+          await safeLog(deps.logger, "warn", "user_theme_publish_ack_failed", error);
+        }
+      } else if (request.action === "delete-user-theme") {
+        if (
+          request.capability !== undefined &&
+          !sameControlCapability(request.capability, (await deps.readState()).controlToken)
+        ) {
+          throw new Error("renderer control capability is invalid");
+        }
+        const updated = await deleteUserTheme({
+          expectedRevision: request.expectedRevision,
+          themeId: request.themeId,
+          requestId: request.requestId,
+        });
+        try {
+          await deps.deliverThemeSelectionResult({
+            requestId: request.requestId,
+            themeId: updated.selectedThemeId,
+            revision: updated.revision,
+            persistenceEnabled: updated.persistenceEnabled,
+          });
+        } catch (error) {
+          await safeLog(deps.logger, "warn", "user_theme_delete_ack_failed", error);
+        }
       }
       return runSafe(
         "controller:ack-renderer-request",
@@ -1335,7 +1909,13 @@ export function createSkinController(input) {
           lease,
           includeHealthCount: true,
           forceRepair: true,
-          ...(request.action === "set-theme" ? { preferStored: false } : {}),
+          ...(
+            request.action === "set-theme" ||
+            request.action === "publish-user-theme" ||
+            request.action === "delete-user-theme"
+              ? { preferStored: false }
+              : {}
+          ),
         }),
         { includeHealthCount: true },
       );
@@ -1415,6 +1995,7 @@ export function createSkinController(input) {
     tick,
     setPersistence: setPersistencePublic,
     setThemeSelection: setThemeSelectionPublic,
+    pendingTransition: () => deps.readTransition(),
     pause,
     resume,
     restore,

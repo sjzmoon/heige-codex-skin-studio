@@ -1,9 +1,18 @@
+import { TRANSPARENCY } from "./skin-css.mjs";
 import { HEX_COLOR } from "./constants.mjs";
 import { RESOURCE_LIMITS } from "./resource-limits.mjs";
+import { THEME_CENTER_STYLE } from "./theme-center-style.mjs";
 
 const DEFAULT_ACCENT = "#24c9d7";
 const CONTROL_ENDPOINT = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})\/v1\/persistence$/;
 const CONTROL_TOKEN = /^[A-Za-z0-9_-]{43}$/;
+const STABLE_VERSION = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
+
+export function previewFromGeneratedCss(css) {
+  if (typeof css !== "string" || css.length === 0) return null;
+  const match = /url\("(data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+)"\)/.exec(css);
+  return match?.[1] ?? null;
+}
 
 // 客户端 CSS 由 Node 端模板加哨兵生成，替换后与内置主题同源，避免两套模板漂移
 export const CSS_SENTINELS = {
@@ -14,6 +23,11 @@ export const CSS_SENTINELS = {
   surface: "#070809",
   text: "#0a0b0c",
 };
+
+// 缺省文案 = Codex 原字。任何没显式传的调用路径，菜单文案跟改造前一字不差。
+const DEFAULT_APPEARANCE_HELP =
+  "字体颜色显示不对？这通常是 Codex 本体的外观配色不匹配。点击左下角头像👉设置👉外观👉选择 浅色/深色 主题✅即可。";
+const DEFAULT_NATIVE_LABEL = "原生 Codex";
 
 function normalizeControl(control) {
   if (control === undefined || control === null) return null;
@@ -65,28 +79,73 @@ export function buildSkinMenuScript({
   activeId,
   styleId,
   menuId,
+  currentVersion,
   cssTemplate = "",
   preferStored = false,
   control = null,
+  appearanceHelp = DEFAULT_APPEARANCE_HELP,
+  nativeLabel = DEFAULT_NATIVE_LABEL,
+  transparencyControl = true,
 }) {
   if (!Array.isArray(entries) || entries.length === 0) {
     throw new Error("皮肤菜单至少需要一个主题");
   }
+  const colorValue = (value, fallback) => HEX_COLOR.test(value ?? "") ? value : fallback;
+  const previewFocusValue = (value) => (
+    value
+    && Number.isInteger(value.x)
+    && Number.isInteger(value.y)
+    && value.x >= 0
+    && value.x <= 100
+    && value.y >= 0
+    && value.y <= 100
+      ? { x: value.x, y: value.y }
+      : { x: 50, y: 50 }
+  );
   const themes = entries.map((entry) => {
     if (!entry?.id || typeof entry.css !== "string") throw new Error("主题条目缺少 id 或 css");
+    const accent = colorValue(entry.colors?.accent ?? entry.accent, DEFAULT_ACCENT);
     return {
       id: String(entry.id),
       name: typeof entry.name === "string" && entry.name.trim() ? entry.name : String(entry.id),
-      accent: HEX_COLOR.test(entry.accent ?? "") ? entry.accent : DEFAULT_ACCENT,
+      origin: entry.origin === "user" ? "user" : "bundled",
+      accent,
+      appearance: ["system", "light", "dark"].includes(entry.appearance)
+        ? entry.appearance
+        : "system",
+      previewFocus: previewFocusValue(entry.previewFocus),
+      thumbnailFocus: previewFocusValue(entry.thumbnailFocus),
+      thumbnailZoom: Number.isInteger(entry.thumbnailZoom)
+        && entry.thumbnailZoom >= 100
+        && entry.thumbnailZoom <= 400
+        ? entry.thumbnailZoom
+        : 100,
+      colors: {
+        accent,
+        secondary: colorValue(entry.colors?.secondary, "#ed6ec1"),
+        surface: colorValue(entry.colors?.surface, "#f5f6fc"),
+        text: colorValue(entry.colors?.text, "#17344f"),
+      },
       css: entry.css,
     };
   });
   if (activeId !== null && !themes.some((theme) => theme.id === activeId)) {
     throw new Error(`当前主题不在菜单列表中：${activeId}`);
   }
+  if (typeof currentVersion !== "string" || !STABLE_VERSION.test(currentVersion)) {
+    throw new Error("当前版本必须是稳定的 X.Y.Z 版本号");
+  }
   const payload = JSON.stringify({
     styleId,
     menuId,
+    currentVersion,
+    // 宿主相关的两句文案由产品档案给，默认值保持 Codex 原字
+    appearanceHelp: typeof appearanceHelp === "string" && appearanceHelp
+      ? appearanceHelp
+      : DEFAULT_APPEARANCE_HELP,
+    nativeLabel: typeof nativeLabel === "string" && nativeLabel
+      ? nativeLabel
+      : DEFAULT_NATIVE_LABEL,
     activeId,
     themes,
     cssTemplate,
@@ -94,16 +153,27 @@ export function buildSkinMenuScript({
     customId: "custom-upload",
     storageKey: "heigeCodexCustomTheme",
     hiddenKey: "heigeCodexSkinMenuHidden",
+    panelOpenKey: "heigeCodexThemeCenterOpen",
+    readabilityKey: "heigeCodexReadabilityEnabled",
+    transparencyKey: "heigeCodexTransparency",
+    transparency: TRANSPARENCY,
+    // 只有接入 --heige-*-opacity 变量的皮肤 CSS 档案才显示通透度滑杆
+    transparencyControl: transparencyControl === true,
     selectedKey: "heigeCodexSkinSelected",
     nativeSel: "__heige_native__",
     preferStored,
     control: normalizeControl(control),
     limits: RESOURCE_LIMITS,
+    themeCenterStyle: THEME_CENTER_STYLE,
   });
+  const previewParserSource = previewFromGeneratedCss.toString();
 
   return `(() => {
   try { window.__heigeCodexSkinRuntime?.dispose?.(); } catch {}
   const data = ${payload};
+  // 可变副本：上传成功后立刻 upsert 正式用户主题，不依赖 reinject 才出现在「我的主题」。
+  const themes = data.themes.slice();
+  const previewFromGeneratedCss = ${previewParserSource};
 
   const runtimeAbortController = new AbortController();
   const signal = runtimeAbortController.signal;
@@ -187,10 +257,18 @@ export function buildSkinMenuScript({
     channel.close();
     const ownedMenu = document.getElementById(data.menuId);
     const ownedStyle = document.getElementById(data.styleId);
+    const ownedChromeStyle = document.querySelector(
+      '[data-heige-role="theme-center-style"][data-heige-generation="' + generation + '"]',
+    );
     if (ownedMenu?.dataset.heigeGeneration === generation) ownedMenu.remove();
     if (ownedStyle?.dataset.heigeGeneration === generation) ownedStyle.remove();
+    ownedChromeStyle?.remove();
     if (window.__heigeCodexSkinRuntime === runtime) {
       delete document.documentElement.dataset.heigeCodexSkin;
+      delete document.documentElement.dataset.heigeReadability;
+      for (const name of Object.keys(data.transparency.surfaces)) {
+        document.documentElement.style.removeProperty("--heige-" + name + "-opacity");
+      }
       try { delete window.__heigeCodexSkin; } catch { window.__heigeCodexSkin = undefined; }
       try { delete window.__heigeCodexSkinRuntime; } catch { window.__heigeCodexSkinRuntime = undefined; }
     }
@@ -227,56 +305,308 @@ export function buildSkinMenuScript({
   }
   style.dataset.heigeGeneration = generation;
 
+  document.querySelectorAll('[data-heige-role="theme-center-style"]').forEach((node) => node.remove());
+  const chromeStyle = document.createElement("style");
+  chromeStyle.dataset.heigeRole = "theme-center-style";
+  chromeStyle.dataset.heigeGeneration = generation;
+  chromeStyle.textContent = data.themeCenterStyle;
+  document.head.appendChild(chromeStyle);
+
   document.getElementById(data.menuId)?.remove();
   const root = document.createElement("div");
   root.id = data.menuId;
   root.dataset.heigeGeneration = generation;
-  // 双平台统一放顶部中间：右上角会撞 Windows 的窗口控制按钮和 Codex 自身菜单；
-  // 顶部中间正是标题栏拖拽区，no-drag 必须保留，否则点击被拖拽吞掉
-  root.style.cssText = "position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:2147483000;font:500 13px/1.4 system-ui;user-select:none;-webkit-app-region:no-drag;";
 
   const button = document.createElement("button");
   button.type = "button";
-  button.setAttribute("aria-label", "打开皮肤菜单");
+  button.dataset.heigeRole = "menu-trigger";
+  button.setAttribute("aria-label", "打开主题中心");
   button.setAttribute("aria-expanded", "false");
   button.title = "HeiGe Codex Skin Studio";
-  button.style.cssText = "display:block;margin:0 auto;width:30px;height:30px;border-radius:50%;border:1px solid rgba(0,0,0,.12);background:rgba(255,255,255,.82);backdrop-filter:blur(10px);box-shadow:0 2px 8px rgba(0,0,0,.14);cursor:pointer;font-size:15px;padding:0;-webkit-app-region:no-drag;";
+  const triggerPreview = document.createElement("span");
+  triggerPreview.dataset.heigeRole = "menu-trigger-preview";
+  triggerPreview.setAttribute("aria-hidden", "true");
+  const triggerText = document.createElement("span");
+  triggerText.textContent = "主题";
   const triggerGlyph = document.createElement("span");
   triggerGlyph.dataset.heigeRole = "menu-trigger-glyph";
-  triggerGlyph.textContent = "\\u{1F3A8}";
+  triggerGlyph.textContent = "\\u2726";
   triggerGlyph.setAttribute("aria-hidden", "true");
-  button.appendChild(triggerGlyph);
+  button.append(triggerPreview, triggerText, triggerGlyph);
 
-  const panel = document.createElement("div");
+  const backdrop = document.createElement("div");
+  backdrop.dataset.heigeRole = "theme-center-backdrop";
+  backdrop.hidden = true;
+
+  const panel = document.createElement("section");
   panel.id = data.menuId + "-panel";
-  panel.dataset.heigeRole = "menu-panel";
-  panel.style.cssText = "display:none;margin-top:8px;width:330px;max-width:calc(100vw - 24px);max-height:calc(100vh - 58px);overflow-y:auto;overscroll-behavior:contain;padding:6px;border-radius:12px;border:1px solid rgba(0,0,0,.1);background:rgba(255,255,255,.94);backdrop-filter:blur(16px);box-shadow:0 10px 30px rgba(0,0,0,.18);color:#17344f;-webkit-app-region:no-drag;";
+  panel.dataset.heigeRole = "theme-center";
+  panel.setAttribute("role", "dialog");
+  panel.setAttribute("aria-modal", "true");
+  panel.setAttribute("aria-labelledby", data.menuId + "-title");
+  panel.setAttribute("aria-describedby", data.menuId + "-description");
+  panel.style.display = "none";
   button.setAttribute("aria-controls", panel.id);
+
+  const header = document.createElement("header");
+  header.dataset.heigeRole = "theme-center-header";
+  const headerCopy = document.createElement("div");
+  const title = document.createElement("h2");
+  title.id = data.menuId + "-title";
+  title.textContent = "HeiGe 主题中心";
+  title.style.cssText = "margin:0;font-size:19px;line-height:1.2;letter-spacing:-.02em;";
+  const description = document.createElement("p");
+  description.id = data.menuId + "-description";
+  description.textContent = "换个背景，也换个工作心情";
+  description.style.cssText = "margin:3px 0 0;font-size:11px;color:rgba(23,52,79,.62);";
+  headerCopy.append(title, description);
+  const saveState = document.createElement("div");
+  saveState.dataset.heigeRole = "save-state";
+  saveState.dataset.state = "saved";
+  saveState.setAttribute("aria-live", "polite");
+  saveState.textContent = "已保存";
+  const closeButton = document.createElement("button");
+  closeButton.type = "button";
+  closeButton.dataset.heigeRole = "theme-center-close";
+  closeButton.setAttribute("aria-label", "关闭主题中心");
+  closeButton.textContent = "\\u00d7";
+  closeButton.style.cssText = "width:34px;height:34px;padding:0;border:1px solid rgba(23,77,102,.12);border-radius:50%;background:rgba(255,255,255,.68);color:#17344f;cursor:pointer;font-size:22px;line-height:30px;";
+  const headerActions = document.createElement("div");
+  headerActions.style.cssText = "display:flex;align-items:center;gap:10px;";
+  headerActions.append(saveState, closeButton);
+  header.append(headerCopy, headerActions);
+
+  const scroll = document.createElement("div");
+  scroll.dataset.heigeRole = "theme-center-scroll";
+  const currentHero = document.createElement("section");
+  currentHero.dataset.heigeRole = "current-theme-hero";
+  const heroCopy = document.createElement("div");
+  const heroEyebrow = document.createElement("small");
+  heroEyebrow.textContent = "当前主题";
+  heroEyebrow.style.cssText = "display:block;margin-bottom:4px;font-size:10px;letter-spacing:.12em;text-transform:uppercase;opacity:.76;";
+  const heroName = document.createElement("strong");
+  heroName.style.cssText = "display:block;font-size:18px;text-shadow:0 1px 8px rgba(0,0,0,.24);";
+  heroCopy.append(heroEyebrow, heroName);
+  currentHero.appendChild(heroCopy);
+  const updateBar = document.createElement("section");
+  updateBar.dataset.heigeRole = "update-bar";
+  updateBar.setAttribute("aria-label", "版本与更新");
+  const versionText = document.createElement("span");
+  versionText.dataset.heigeRole = "update-version";
+  versionText.setAttribute("aria-live", "polite");
+  versionText.textContent = "当前版本 v" + data.currentVersion;
+  const updateButton = document.createElement("button");
+  updateButton.type = "button";
+  updateButton.dataset.heigeRole = "update-check";
+  updateButton.textContent = "检查更新";
+  updateButton.disabled = data.control?.available !== true;
+  updateBar.append(versionText, updateButton);
+  const appearanceHelp = document.createElement("aside");
+  appearanceHelp.dataset.heigeRole = "appearance-help";
+  appearanceHelp.setAttribute("role", "note");
+  appearanceHelp.setAttribute("aria-label", "字体颜色显示异常处理");
+  appearanceHelp.textContent = data.appearanceHelp;
+  const quickActions = document.createElement("section");
+  quickActions.dataset.heigeRole = "quick-actions";
+  const customSection = document.createElement("section");
+  customSection.dataset.heigeRole = "custom-theme-section";
+  customSection.hidden = true;
+  const customHeading = document.createElement("h3");
+  customHeading.textContent = "我的主题";
+  customHeading.style.cssText = "margin:0 0 9px;font-size:13px;";
+  const customGrid = document.createElement("div");
+  customGrid.dataset.heigeRole = "custom-theme-grid";
+  customSection.append(customHeading, customGrid);
+  const builtInHeading = document.createElement("h3");
+  builtInHeading.textContent = "内置主题";
+  builtInHeading.style.cssText = "margin:0 0 9px;font-size:13px;";
+  const themeGrid = document.createElement("section");
+  themeGrid.dataset.heigeRole = "theme-grid";
+  scroll.append(currentHero, updateBar, appearanceHelp, quickActions, customSection, builtInHeading, themeGrid);
+  const footer = document.createElement("footer");
+  footer.dataset.heigeRole = "theme-center-footer";
+  panel.append(header, scroll, footer);
+  backdrop.appendChild(panel);
+
+  const validTransparency = (value) => Number.isInteger(value) && value >= 0 && value <= 100;
+  const parseTransparency = (value) => {
+    if (value === null) return data.transparency.defaultValue;
+    if (typeof value !== "string" || !/^(?:0|[1-9][0-9]?|100)$/.test(value)) return null;
+    return Number(value);
+  };
+  const readTransparency = () => {
+    try { return parseTransparency(localStorage.getItem(data.transparencyKey)) ?? data.transparency.defaultValue; }
+    catch { return data.transparency.defaultValue; }
+  };
+  const transparencySection = document.createElement("section");
+  transparencySection.dataset.heigeRole = "transparency-section";
+  const transparencyLabel = document.createElement("label");
+  transparencyLabel.id = data.menuId + "-transparency-title";
+  transparencyLabel.htmlFor = data.menuId + "-transparency";
+  transparencyLabel.textContent = "界面通透度";
+  const transparencyValue = document.createElement("output");
+  transparencyValue.setAttribute("for", transparencyLabel.htmlFor);
+  transparencyValue.dataset.heigeRole = "transparency-value";
+  const transparencySlider = document.createElement("input");
+  transparencySlider.id = transparencyLabel.htmlFor;
+  transparencySlider.type = "range";
+  transparencySlider.min = "0";
+  transparencySlider.max = "100";
+  transparencySlider.step = "1";
+  transparencySlider.setAttribute("tabindex", "0");
+  transparencySlider.dataset.heigeRole = "transparency-slider";
+  transparencySlider.setAttribute("aria-labelledby", transparencyLabel.id);
+  transparencySlider.setAttribute("aria-valuemin", "0");
+  transparencySlider.setAttribute("aria-valuemax", "100");
+  const transparencyHelp = document.createElement("div");
+  transparencyHelp.id = data.menuId + "-transparency-help";
+  transparencyHelp.dataset.heigeRole = "transparency-help";
+  transparencyHelp.textContent = "越大越通透，50 为默认。关闭阅读增强后，回答背景保持完全通透。";
+  transparencySlider.setAttribute("aria-describedby", transparencyHelp.id);
+  transparencySection.append(transparencyLabel, transparencySlider, transparencyValue, transparencyHelp);
+  footer.appendChild(transparencySection);
+  transparencySection.hidden = !data.transparencyControl;
+  let transparency = data.transparency.defaultValue;
+  const setTransparency = (value, persist = true, broadcast = true) => {
+    assertCurrent();
+    if (!validTransparency(value)) return false;
+    transparency = value;
+    for (const [name, base] of Object.entries(data.transparency.surfaces)) {
+      const opacity = Math.max(data.transparency.minOpacity, Math.min(100,
+        base - (value - data.transparency.defaultValue) * data.transparency.factor));
+      document.documentElement.style.setProperty("--heige-" + name + "-opacity", Number(opacity.toFixed(1)) + "%");
+    }
+    transparencySlider.value = String(value);
+    transparencySlider.setAttribute("aria-valuenow", String(value));
+    transparencySlider.setAttribute("aria-valuetext", value + "，" + (value === 50 ? "默认" : "越大越通透"));
+    transparencyValue.textContent = value + (value === 50 ? "（默认）" : "");
+    if (persist) {
+      try { localStorage.setItem(data.transparencyKey, String(value)); } catch {}
+    }
+    if (broadcast) publish("transparency", value);
+    return true;
+  };
+  // 原生 range 提供方向键、Home/End 和辅助技术语义，input 同时覆盖拖动与键盘。
+  listen(transparencySlider, "input", () => setTransparency(Number(transparencySlider.value)));
+  setTransparency(readTransparency(), false, false);
+
+  const readReadability = () => {
+    assertCurrent();
+    try { return localStorage.getItem(data.readabilityKey) !== "0"; } catch { return true; }
+  };
+  const writeReadability = (value) => {
+    assertCurrent();
+    try { localStorage.setItem(data.readabilityKey, value ? "1" : "0"); } catch {}
+  };
+  const readabilitySection = document.createElement("section");
+  readabilitySection.dataset.heigeRole = "readability-section";
+  const readabilityCopy = document.createElement("div");
+  readabilityCopy.style.cssText = "min-width:0;";
+  const readabilityTitle = document.createElement("div");
+  readabilityTitle.id = data.menuId + "-readability-title";
+  readabilityTitle.textContent = "阅读增强";
+  readabilityTitle.style.cssText = "font-weight:750;letter-spacing:.01em;color:#17344f;";
+  const readabilityState = document.createElement("div");
+  readabilityState.id = data.menuId + "-readability-state";
+  readabilityState.dataset.heigeRole = "readability-state";
+  readabilityState.style.cssText = "margin-top:1px;font-size:11px;color:rgba(23,52,79,.68);";
+  readabilityCopy.append(readabilityTitle, readabilityState);
+  const readabilitySwitch = document.createElement("button");
+  readabilitySwitch.type = "button";
+  readabilitySwitch.dataset.heigeRole = "readability-switch";
+  readabilitySwitch.setAttribute("role", "switch");
+  readabilitySwitch.setAttribute("tabindex", "0");
+  readabilitySwitch.setAttribute("aria-labelledby", readabilityTitle.id);
+  readabilitySwitch.setAttribute("aria-describedby", readabilityState.id);
+  readabilitySwitch.style.cssText = "position:relative;flex:none;width:42px;height:24px;padding:0;border:1px solid #31526b;border-radius:999px;cursor:pointer;-webkit-app-region:no-drag;";
+  const readabilityKnob = document.createElement("span");
+  readabilityKnob.setAttribute("aria-hidden", "true");
+  readabilityKnob.style.cssText = "position:absolute;top:3px;width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.24);";
+  readabilitySwitch.appendChild(readabilityKnob);
+  readabilitySection.append(readabilityCopy, readabilitySwitch);
+  footer.appendChild(readabilitySection);
+
+  let readabilityEnabled = true;
+  const paintReadability = () => {
+    assertCurrent();
+    readabilitySwitch.setAttribute("aria-checked", String(readabilityEnabled));
+    readabilitySwitch.style.background = readabilityEnabled ? "#087d8a" : "#66788a";
+    readabilityKnob.style.left = readabilityEnabled ? "21px" : "4px";
+    readabilityState.textContent = readabilityEnabled ? "已开启，文字更清晰" : "已关闭，背景完全通透";
+  };
+  const setReadability = (value, persist = true, broadcast = true) => {
+    assertCurrent();
+    if (typeof value !== "boolean") return false;
+    readabilityEnabled = value;
+    document.documentElement.dataset.heigeReadability = value ? "on" : "off";
+    paintReadability();
+    if (persist) writeReadability(value);
+    if (broadcast) publish("readability", value);
+    return true;
+  };
+  listen(readabilitySwitch, "click", () => setReadability(!readabilityEnabled));
+  listen(readabilitySwitch, "keydown", (event) => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    event.preventDefault();
+    setReadability(!readabilityEnabled);
+  });
+  setReadability(readReadability(), false, false);
+
   let hidden = false;
+  const writePanelOpen = (open) => {
+    try {
+      if (open) sessionStorage.setItem(data.panelOpenKey, "1");
+      else sessionStorage.removeItem(data.panelOpenKey);
+    } catch {}
+  };
+  const readPanelOpen = () => {
+    try { return sessionStorage.getItem(data.panelOpenKey) === "1"; } catch { return false; }
+  };
   const setPanelOpen = (open, { focusTrigger = false } = {}) => {
     assertCurrent();
     const next = open === true && !hidden;
-    if (!next && focusTrigger) button.focus();
-    panel.style.display = next ? "block" : "none";
+    backdrop.hidden = !next;
+    panel.style.display = next ? "grid" : "none";
     button.setAttribute("aria-expanded", String(next));
-    button.setAttribute("aria-label", hidden ? "显示皮肤菜单" : next ? "关闭皮肤菜单" : "打开皮肤菜单");
+    button.setAttribute("aria-label", hidden ? "显示主题入口" : "打开主题中心");
+    writePanelOpen(next);
+    if (next) closeButton.focus();
+    else if (focusTrigger) button.focus();
   };
   listen(panel, "focusin", (event) => {
     event.target?.scrollIntoView?.({ block: "nearest" });
   });
   listen(panel, "keydown", (event) => {
-    if (event.key !== "Escape" || panel.style.display === "none") return;
-    event.preventDefault();
-    event.stopPropagation();
-    setPanelOpen(false, { focusTrigger: true });
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      setPanelOpen(false, { focusTrigger: true });
+      return;
+    }
+    if (event.key !== "Tab") return;
+    const focusable = [...panel.querySelectorAll("button:not([disabled]),[tabindex='0']")];
+    if (focusable.length === 0) return;
+    const first = focusable[0];
+    const last = focusable.at(-1);
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  });
+  listen(closeButton, "click", () => setPanelOpen(false, { focusTrigger: true }));
+  listen(backdrop, "click", (event) => {
+    if (event.target === backdrop) setPanelOpen(false, { focusTrigger: true });
   });
 
   const rows = new Map();
   const paint = (id) => {
-    for (const [rowId, row] of rows) {
-      row.style.background = rowId === id ? "rgba(36,201,215,.16)" : "transparent";
-      row.style.fontWeight = rowId === id ? "700" : "500";
-      if (row.hasAttribute("aria-pressed")) row.setAttribute("aria-pressed", String(rowId === id));
+    for (const [rowId, item] of rows) {
+      const selected = rowId === id || (id === data.nativeSel && rowId === null);
+      if (item.hasAttribute("aria-pressed")) item.setAttribute("aria-pressed", String(selected));
+      item.querySelector('[data-heige-role="theme-check"]')?.toggleAttribute("hidden", !selected);
     }
   };
   const row = (label, dotColor, onPick, before, { role = "menu-action", selectable = false } = {}) => {
@@ -284,20 +614,78 @@ export function buildSkinMenuScript({
     item.type = "button";
     item.dataset.heigeRole = role;
     if (selectable) item.setAttribute("aria-pressed", "false");
-    item.style.cssText = "display:flex;align-items:center;gap:8px;width:100%;padding:7px 10px;border:0;border-radius:8px;background:transparent;color:inherit;cursor:pointer;font:inherit;text-align:left;";
+    item.style.cssText = "display:flex;align-items:center;gap:9px;min-height:42px;width:100%;padding:8px 12px;color:inherit;cursor:pointer;text-align:left;";
     const dot = document.createElement("span");
     dot.setAttribute("aria-hidden", "true");
     dot.style.cssText = "width:10px;height:10px;border-radius:50%;flex:none;background:" + dotColor + ";";
     const text = document.createElement("span");
     text.textContent = label;
     item.append(dot, text);
-    listen(item, "mouseenter", () => { if (item.style.fontWeight !== "700") item.style.background = "rgba(0,0,0,.05)"; });
-    // 先无条件复位再 paint：上传行/隐藏行不在 rows 里，paint 遍历不到它们，
-    // 只靠 paint 会让这两行的 hover 灰底永久残留
-    listen(item, "mouseleave", () => { item.style.background = "transparent"; paint(document.documentElement.dataset.heigeCodexSkin ?? null); });
     listen(item, "click", () => onPick(item));
-    if (before) panel.insertBefore(item, before); else panel.appendChild(item);
+    const parent = role === "upload-trigger" || role === "native-option"
+      ? quickActions
+      : role === "hide-trigger"
+        ? footer
+        : themeGrid;
+    if (before?.parentElement === parent) parent.insertBefore(item, before);
+    else parent.appendChild(item);
     return item;
+  };
+
+  const themePreview = ({ dataUrl, colors, label }) => {
+    const preview = document.createElement("span");
+    preview.dataset.heigeRole = "theme-preview";
+    preview.setAttribute("aria-label", label);
+    if (dataUrl !== null) {
+      preview.style.backgroundImage = "url(" + JSON.stringify(dataUrl) + ")";
+    } else {
+      const list = [colors.accent, colors.secondary, colors.surface];
+      preview.dataset.fallbackColors = list.join(",");
+      preview.style.background = "linear-gradient(135deg," + list[0] + "," + list[1] + " 52%," + list[2] + ")";
+    }
+    return preview;
+  };
+  const createThemeCard = (theme, onPick) => {
+    const thumbnailFocus = theme.thumbnailFocus ?? { x: 50, y: 50 };
+    const thumbnailZoom = theme.thumbnailZoom ?? 100;
+    const card = document.createElement("button");
+    card.type = "button";
+    card.dataset.heigeRole = "theme-option";
+    card.dataset.heigeThemeId = theme.id;
+    card.setAttribute("aria-pressed", "false");
+    const preview = themePreview({
+      dataUrl: theme.dataUrl ?? previewFromGeneratedCss(theme.css),
+      colors: theme.colors,
+      label: theme.name + " 主题预览",
+    });
+    preview.style.backgroundPosition = thumbnailFocus.x + "% " + thumbnailFocus.y + "%";
+    preview.style.backgroundSize = thumbnailZoom + "% auto";
+    const copy = document.createElement("span");
+    copy.dataset.heigeRole = "theme-card-copy";
+    copy.style.cssText = "align-self:center;min-width:0;";
+    const name = document.createElement("strong");
+    name.textContent = theme.name;
+    name.style.cssText = "display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+    const id = document.createElement("small");
+    id.textContent = theme.id.toUpperCase().replaceAll("-", " ");
+    id.style.cssText = "display:block;margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:9px;letter-spacing:.08em;opacity:.58;";
+    const colors = document.createElement("span");
+    colors.dataset.heigeRole = "theme-color-dots";
+    colors.style.cssText = "display:flex;gap:4px;margin-top:7px;";
+    for (const value of [theme.colors.accent, theme.colors.secondary, theme.colors.surface]) {
+      const dot = document.createElement("i");
+      dot.style.cssText = "width:7px;height:7px;border-radius:50%;background:" + value + ";";
+      colors.appendChild(dot);
+    }
+    copy.append(name, id, colors);
+    const check = document.createElement("span");
+    check.dataset.heigeRole = "theme-check";
+    check.textContent = "\\u2713";
+    check.setAttribute("aria-hidden", "true");
+    check.hidden = true;
+    card.append(preview, copy, check);
+    listen(card, "click", () => onPick(card));
+    return card;
   };
 
   // 正式主题由 controller state 决定。localStorage 只保留本机快捷图片与兼容事件。
@@ -305,14 +693,48 @@ export function buildSkinMenuScript({
   const readSelected = () => { assertCurrent(); try { return localStorage.getItem(data.selectedKey); } catch { return null; } };
   // 卸载皮肤后 style 已脱离 DOM，任何脚本化调用不得再改 dataset/写存储，否则污染 status
   const alive = () => { assertCurrent(); return style.isConnected; };
+  let paintCurrentTheme = () => {};
+  let lastRequestedAppearance = null;
+  const effectiveAppearance = (appearance) => {
+    if (appearance === "light" || appearance === "dark") return appearance;
+    try {
+      const system = globalThis.electronBridge?.getSystemThemeVariant?.();
+      if (system === "light" || system === "dark") return system;
+    } catch {}
+    return globalThis.matchMedia?.("(prefers-color-scheme: dark)")?.matches ? "dark" : "light";
+  };
+  const applyCodexAppearance = (appearance) => {
+    if (!["system", "light", "dark"].includes(appearance)) return false;
+    const effective = effectiveAppearance(appearance);
+    document.documentElement.classList.toggle("electron-dark", effective === "dark");
+    document.documentElement.classList.toggle("electron-light", effective === "light");
+    if (lastRequestedAppearance === appearance) return true;
+    const bridge = globalThis.electronBridge;
+    if (typeof bridge?.sendMessageFromView !== "function") return false;
+    lastRequestedAppearance = appearance;
+    const requestId = "heige-appearance-" + generation + "-" + globalThis.crypto.randomUUID();
+    void Promise.resolve(bridge.sendMessageFromView({
+      type: "fetch",
+      requestId,
+      url: "vscode://codex/set-setting",
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ key: "appearanceTheme", value: appearance }),
+    })).catch(() => {
+      if (lastRequestedAppearance === appearance) lastRequestedAppearance = null;
+    });
+    return true;
+  };
 
   const setTheme = (id, persist = true, broadcast = true) => {
     if (!alive()) return;
-    const theme = data.themes.find((candidate) => candidate.id === id);
+    const theme = themes.find((candidate) => candidate.id === id);
     if (!theme) return;
     style.textContent = theme.css;
     document.documentElement.dataset.heigeCodexSkin = theme.id;
+    applyCodexAppearance(theme.appearance);
     paint(theme.id);
+    paintCurrentTheme(theme.id);
     if (persist) writeSelected(theme.id);
     if (broadcast) publish("theme", theme.id);
   };
@@ -320,7 +742,8 @@ export function buildSkinMenuScript({
     if (!alive()) return;
     style.textContent = "";
     delete document.documentElement.dataset.heigeCodexSkin;
-    paint(null);
+    paint(data.nativeSel);
+    paintCurrentTheme(data.nativeSel);
     if (persist) writeSelected(data.nativeSel);
     if (broadcast) publish("theme", data.nativeSel);
   };
@@ -330,15 +753,75 @@ export function buildSkinMenuScript({
     else setTheme(id);
     return true;
   };
+  let publishUserThemeToLauncher = async (theme) => {
+    const persisted = saveCustom(theme);
+    applyCustomTheme(theme);
+    showUploadAlert(
+      persisted
+        ? "控制通道不可用：自定义图仅保存在本机快捷槽，未写入启动器。"
+        : "控制通道不可用，且本地存储不足；本次外观已应用但重启后可能丢失。",
+      persisted ? "warning" : "error",
+    );
+    return false;
+  };
 
-  for (const theme of data.themes) {
-    const themeRow = row(theme.name, theme.accent, () => {
-      void requestThemeSelection(theme.id).then((applied) => {
-        if (applied) setPanelOpen(false, { focusTrigger: true });
-      });
-    }, null, { role: "theme-option", selectable: true });
-    themeRow.dataset.heigeThemeId = theme.id;
+  let requestDeleteUserTheme = async () => false;
+  const mountUserThemeRow = (theme) => {
+    const existing = document.querySelector(
+      '[data-heige-role="user-theme-row"][data-heige-theme-id="' + theme.id + '"]',
+    );
+    if (existing) {
+      const card = rows.get(theme.id);
+      if (card) {
+        card.querySelector('[data-heige-role="theme-card-copy"] strong').textContent = theme.name;
+        const preview = card.querySelector('[data-heige-role="theme-preview"]');
+        const previewUrl = theme.dataUrl ?? previewFromGeneratedCss(theme.css);
+        if (preview && previewUrl) {
+          preview.style.backgroundImage = "url(" + JSON.stringify(previewUrl) + ")";
+        }
+      }
+      existing.querySelector('[data-heige-role="user-theme-delete"]')
+        ?.setAttribute("aria-label", "删除自定义主题：" + theme.name);
+      customSection.hidden = false;
+      return;
+    }
+    const themeRow = createThemeCard(theme, () => {
+      void requestThemeSelection(theme.id);
+    });
     rows.set(theme.id, themeRow);
+    const wrap = document.createElement("div");
+    wrap.dataset.heigeRole = "user-theme-row";
+    wrap.dataset.heigeThemeId = theme.id;
+    wrap.style.cssText = "display:grid;grid-template-columns:minmax(0,1fr) 30px;align-items:center;gap:4px;margin-bottom:10px;";
+    const del = document.createElement("button");
+    del.type = "button";
+    del.dataset.heigeRole = "user-theme-delete";
+    del.setAttribute("aria-label", "删除自定义主题：" + theme.name);
+    del.textContent = "\\u00d7";
+    // 加大热区，避免点到旁边主题卡；禁止拖入 Electron 窗口拖拽区。
+    del.style.cssText = "flex:none;width:32px;height:32px;margin:0;padding:0;border:0;border-radius:50%;background:transparent;color:#713a31;cursor:pointer;font:700 18px/32px system-ui;position:relative;z-index:2;-webkit-app-region:no-drag;";
+    listen(del, "mouseenter", () => { del.style.background = "rgba(220,60,60,.15)"; del.style.color = "#8f211d"; });
+    listen(del, "mouseleave", () => { del.style.background = "transparent"; del.style.color = "#713a31"; });
+    listen(del, "click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      void requestDeleteUserTheme(theme.id);
+    });
+    wrap.append(themeRow, del);
+    customGrid.appendChild(wrap);
+    customSection.hidden = false;
+  };
+
+  for (const theme of themes) {
+    if (theme.origin === "user") {
+      mountUserThemeRow(theme);
+    } else {
+      const themeRow = createThemeCard(theme, () => {
+        void requestThemeSelection(theme.id);
+      });
+      rows.set(theme.id, themeRow);
+      themeGrid.appendChild(themeRow);
+    }
   }
 
   // ---- 自定义图片：本地选图 -> 压缩 -> 取色 -> 生成 CSS -> 持久化 ----
@@ -504,16 +987,24 @@ export function buildSkinMenuScript({
       (error) => finish(reject, error),
     );
   });
-  const buildCustomCss = (dataUrl, colors) => data.cssTemplate
+  const buildCustomCss = (dataUrl, colors, themeId = data.customId) => data.cssTemplate
     .split(data.sentinels.hero).join(dataUrl)
     .split(data.sentinels.accent).join(colors.accent)
     .split(data.sentinels.secondary).join(colors.secondary)
     .split(data.sentinels.surface).join(colors.surface)
     .split(data.sentinels.text).join(colors.text)
-    .split(data.sentinels.id).join(data.customId);
+    .split(data.sentinels.id).join(themeId);
 
   const hex = (r, g, b) => "#" + [r, g, b].map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, "0")).join("");
   const mix = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
+  const appearanceFromColors = (colors) => {
+    const surface = typeof colors?.surface === "string" ? colors.surface : "";
+    if (!/^#[0-9a-f]{6}$/i.test(surface)) return "system";
+    const r = Number.parseInt(surface.slice(1, 3), 16);
+    const g = Number.parseInt(surface.slice(3, 5), 16);
+    const b = Number.parseInt(surface.slice(5, 7), 16);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b > 128 ? "light" : "dark";
+  };
 
   const extractPalette = (canvas) => {
     const ctx = canvas.getContext("2d");
@@ -548,21 +1039,76 @@ export function buildSkinMenuScript({
     const surface = light ? mix(accent, [252, 252, 255], 0.92) : mix(accent, [12, 12, 18], 0.86);
     const text = light ? mix(accent, [16, 24, 40], 0.82) : mix(accent, [244, 246, 252], 0.85);
     return {
-      accent: hex(...accent),
-      secondary: hex(...second),
-      surface: hex(...surface),
-      text: hex(...text),
+      appearance: light ? "light" : "dark",
+      colors: {
+        accent: hex(...accent),
+        secondary: hex(...second),
+        surface: hex(...surface),
+        text: hex(...text),
+      },
     };
   };
 
   let currentCustom = null;   // 内存态：save 失败时仍以它为准，不被 localStorage 里的旧图覆盖
+  const paintSaveState = (state, message) => {
+    saveState.dataset.state = state;
+    saveState.textContent = message;
+  };
+  paintCurrentTheme = (themeId) => {
+    const theme = themes.find((candidate) => candidate.id === themeId);
+    const custom = themeId === data.customId
+      ? currentCustom ?? loadCustom()
+      : (theme ? null : currentCustom);
+    const preview = theme
+      ? (theme.dataUrl ?? previewFromGeneratedCss(theme.css))
+      : custom?.dataUrl ?? null;
+    currentHero.dataset.themeId = themeId;
+    const previewFocus = theme?.previewFocus ?? { x: 50, y: 50 };
+    const thumbnailFocus = theme?.thumbnailFocus ?? { x: 50, y: 50 };
+    const thumbnailZoom = theme?.thumbnailZoom ?? 100;
+    if (custom !== null || theme?.origin === "user") {
+      currentHero.style.backgroundPosition = "center, center";
+      currentHero.style.backgroundSize = "100% 100%, contain";
+      currentHero.style.backgroundRepeat = "no-repeat";
+    } else {
+      currentHero.style.backgroundPosition = previewFocus.x + "% " + previewFocus.y + "%";
+      currentHero.style.backgroundSize = "";
+      currentHero.style.backgroundRepeat = "";
+    }
+    currentHero.style.backgroundImage = preview === null
+      ? "linear-gradient(135deg,#26343b,#67757a)"
+      : "linear-gradient(90deg,rgba(7,28,52,.84),rgba(7,28,52,.18)),url("
+        + JSON.stringify(preview) + ")";
+    heroName.textContent = theme?.name
+      ?? (custom ? custom?.name ?? "我的主题" : data.nativeLabel);
+    for (const [id, card] of rows) {
+      const selected = id === themeId || (themeId === data.nativeSel && id === null);
+      card.setAttribute("aria-pressed", String(selected));
+      card.querySelector('[data-heige-role="theme-check"]')?.toggleAttribute("hidden", !selected);
+    }
+    const triggerUrl = theme === undefined ? custom?.dataUrl ?? null : previewFromGeneratedCss(theme.css);
+    triggerPreview.style.backgroundPosition = theme === undefined
+      ? "center"
+      : thumbnailFocus.x + "% " + thumbnailFocus.y + "%";
+    triggerPreview.style.backgroundSize = theme === undefined
+      ? "cover"
+      : thumbnailZoom + "% auto";
+    triggerPreview.style.backgroundImage = triggerUrl === null
+      ? "linear-gradient(135deg,#26343b,#98a4a8)"
+      : "url(" + JSON.stringify(triggerUrl) + ")";
+    root.style.setProperty("--heige-accent", theme?.colors.accent ?? custom?.colors?.accent ?? "#19c9e5");
+  };
   const applyCustomTheme = (theme, persist = true, broadcast = true) => {
     if (!alive()) return;
     currentCustom = theme;
+    applyCodexAppearance(theme.appearance ?? appearanceFromColors(theme.colors));
     style.textContent = buildCustomCss(theme.dataUrl, theme.colors);
     document.documentElement.dataset.heigeCodexSkin = data.customId;
     ensureCustomRow(theme);
     paint(data.customId);
+    paintCurrentTheme(data.customId);
+    // 自定义是 renderer 本地快捷槽，永不写入启动器 selectedThemeId / lastNonNativeThemeId。
+    paintSaveState("local", "仅本机快捷 · 未写入启动器");
     if (persist) writeSelected(data.customId);
     if (broadcast) publish("theme", data.customId);
   };
@@ -570,31 +1116,72 @@ export function buildSkinMenuScript({
   let customRow = null;
   let customRowContainer = null;
   let customDelete = null;
-  const deleteCustom = () => {
-    assertCurrent();
+  const removeLegacyCustomRow = () => {
     try { localStorage.removeItem(data.storageKey); } catch {}
     currentCustom = null;
-    if (document.documentElement.dataset.heigeCodexSkin === data.customId) clearTheme();
     customRowContainer?.remove();
     rows.delete(data.customId);
     customRow = null;
     customRowContainer = null;
     customDelete = null;
+    if (customGrid.childElementCount === 0) customSection.hidden = true;
+  };
+  // publish 成功后立刻把正式用户主题插进「我的主题」，不依赖 reinject。
+  const upsertPublishedUserTheme = (source, themeId) => {
+    if (typeof themeId !== "string" || themeId.length === 0) return null;
+    if (typeof source?.dataUrl !== "string" || source.dataUrl.length === 0) return null;
+    if (!source?.colors || typeof source.colors !== "object") return null;
+    const appearance = source.appearance ?? appearanceFromColors(source.colors);
+    const name = typeof source.name === "string" && source.name.trim()
+      ? source.name.trim()
+      : "我的主题";
+    const entry = {
+      id: themeId,
+      name,
+      origin: "user",
+      accent: source.colors.accent,
+      appearance,
+      colors: source.colors,
+      css: buildCustomCss(source.dataUrl, source.colors, themeId),
+      dataUrl: source.dataUrl,
+    };
+    const index = themes.findIndex((candidate) => candidate.id === themeId);
+    if (index >= 0) themes[index] = entry;
+    else themes.push(entry);
+    removeLegacyCustomRow();
+    mountUserThemeRow(entry);
+    return entry;
+  };
+  const deleteCustom = () => {
+    assertCurrent();
+    const wasActive = document.documentElement.dataset.heigeCodexSkin === data.customId;
+    removeLegacyCustomRow();
+    if (wasActive) clearTheme();
   };
   const ensureCustomRow = (theme) => {
     if (customRow) {
-      customRow.querySelector("span + span").textContent = theme.name;
-      customRow.firstChild.style.background = theme.colors.accent;
+      customRow.querySelector('[data-heige-role="theme-card-copy"] strong').textContent = theme.name;
+      customRow.querySelector('[data-heige-role="theme-preview"]').style.backgroundImage =
+        "url(" + JSON.stringify(theme.dataUrl) + ")";
       customDelete.setAttribute("aria-label", "删除自定义主题：" + theme.name);
       return;
     }
-    customRow = row(theme.name, theme.colors.accent, () => {
-      applyCustomTheme(currentCustom ?? loadCustom() ?? theme);
-      setPanelOpen(false, { focusTrigger: true });
-    }, uploadRow, { role: "theme-option", selectable: true });
-    customRow.dataset.heigeThemeId = data.customId;
-    const text = customRow.querySelector("span + span");
-    text.style.cssText = "flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+    customRow = createThemeCard({
+      id: data.customId,
+      name: theme.name,
+      dataUrl: theme.dataUrl,
+      colors: theme.colors,
+      css: "",
+    }, () => {
+      const next = currentCustom ?? loadCustom() ?? theme;
+      if (!next) return;
+      // 控制通道可用时：旧本机快捷槽点击改为写入启动器，不再停留在「仅本机快捷」。
+      if (data.control?.available === true) {
+        void publishUserThemeToLauncher(next);
+        return;
+      }
+      applyCustomTheme(next);
+    });
     customDelete = document.createElement("button");
     customDelete.type = "button";
     customDelete.dataset.heigeRole = "custom-delete";
@@ -603,11 +1190,16 @@ export function buildSkinMenuScript({
     customDelete.style.cssText = "flex:none;width:24px;height:24px;padding:0;border:0;border-radius:50%;background:transparent;color:#713a31;cursor:pointer;font:700 14px/24px system-ui;";
     listen(customDelete, "mouseenter", () => { customDelete.style.background = "rgba(220,60,60,.15)"; customDelete.style.color = "#8f211d"; });
     listen(customDelete, "mouseleave", () => { customDelete.style.background = "transparent"; customDelete.style.color = "#713a31"; });
-    listen(customDelete, "click", deleteCustom);
+    listen(customDelete, "click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      deleteCustom();
+    });
     customRowContainer = document.createElement("div");
-    customRowContainer.style.cssText = "display:flex;align-items:center;gap:2px;";
-    panel.insertBefore(customRowContainer, customRow);
+    customRowContainer.style.cssText = "display:grid;grid-template-columns:minmax(0,1fr) 30px;align-items:center;gap:4px;margin-bottom:18px;";
     customRowContainer.append(customRow, customDelete);
+    customGrid.appendChild(customRowContainer);
+    customSection.hidden = false;
     rows.set(data.customId, customRow);
   };
 
@@ -624,6 +1216,9 @@ export function buildSkinMenuScript({
         name: typeof saved.name === "string" ? saved.name.slice(0, 120) : "我的图片",
         dataUrl: saved.dataUrl,
         colors: Object.fromEntries(["accent", "secondary", "surface", "text"].map((key) => [key, saved.colors[key]])),
+        appearance: ["light", "dark"].includes(saved.appearance)
+          ? saved.appearance
+          : appearanceFromColors(saved.colors),
       };
     } catch { return null; }
   };
@@ -641,7 +1236,7 @@ export function buildSkinMenuScript({
   uploadAlert.setAttribute("aria-busy", "false");
   uploadAlert.hidden = true;
   uploadAlert.style.cssText = "margin:6px 4px;padding:7px 8px;border-radius:7px;background:rgba(187,72,50,.10);font-size:11px;line-height:1.5;color:#713a31;white-space:pre-line;";
-  panel.appendChild(uploadAlert);
+  scroll.insertBefore(uploadAlert, customSection);
   const showUploadAlert = (message, kind = "error") => {
     assertCurrent();
     uploadAlert.textContent = String(message).replace(/[\\r\\n\\t]+/g, " ").slice(0, 180);
@@ -719,21 +1314,18 @@ export function buildSkinMenuScript({
         if (typeof encoded !== "string" || !encoded.startsWith("data:image/webp")) throw imageError("图片压缩失败");
         const encodedMetadata = parseDataUrlImage(encoded).metadata;
         if (encodedMetadata.width !== full.width || encodedMetadata.height !== full.height) throw imageError("图片压缩结果尺寸不一致");
+        const palette = extractPalette(sample);
         const theme = {
           name: name || "\\u6211\\u7684\\u56fe\\u7247",
           dataUrl: encoded,
-          colors: extractPalette(sample),
+          colors: palette.colors,
+          appearance: palette.appearance,
         };
         assertCurrent();
-        const persisted = saveCustom(theme);
-        applyCustomTheme(theme);
-        showUploadAlert(
-          persisted
-            ? "自定义图片已应用并保存到当前 Codex 的本地快捷槽。它不会改写最近正式主题；自动补针或常驻启动时可能继续显示，清除本地数据后会丢失。"
-            : "自定义图片本次已应用，但存储空间不足，重启后不会保留。",
-          persisted ? "success" : "warning",
+        void publishUserThemeToLauncher(theme).then(
+          () => finish(resolve, theme.colors),
+          (error) => fail(error),
         );
-        finish(resolve, theme.colors);
       } catch (error) {
         fail(error);
       }
@@ -843,10 +1435,11 @@ export function buildSkinMenuScript({
   let getPersistenceState = () => null;
   let applyRemotePersistence = () => false;
   let controlRequest = null;
+  let themePending = false;
   if (data.control?.available === true) {
     const section = document.createElement("section");
     section.dataset.heigeRole = "persistence-section";
-    section.style.cssText = "margin-top:6px;padding:10px;border-top:1px solid rgba(23,52,79,.1);background:rgba(36,201,215,.055);border-radius:9px;";
+    section.style.cssText = "display:flex;align-items:center;flex:1;min-width:0;";
 
     const heading = document.createElement("div");
     heading.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:14px;";
@@ -888,7 +1481,7 @@ export function buildSkinMenuScript({
     confirmation.setAttribute("aria-describedby", helper.id);
     confirmation.setAttribute("aria-busy", "false");
     confirmation.hidden = true;
-    confirmation.style.cssText = "margin-top:9px;padding:9px;border:1px solid rgba(187,72,50,.24);border-radius:8px;background:rgba(255,244,240,.92);";
+    confirmation.style.cssText = "padding:12px;border:1px solid rgba(187,72,50,.24);border-radius:12px;background:rgba(255,244,240,.96);";
     const confirmationText = document.createElement("div");
     confirmationText.id = data.menuId + "-persistence-confirmation-text";
     confirmationText.textContent = "确认关闭常驻？本次会话仍继续使用皮肤，下次启动将恢复原生界面。";
@@ -914,17 +1507,18 @@ export function buildSkinMenuScript({
     alert.setAttribute("role", "alert");
     alert.setAttribute("aria-live", "polite");
     alert.hidden = true;
-    alert.style.cssText = "margin-top:8px;padding:7px 8px;border-radius:7px;background:rgba(23,52,79,.07);font-size:11px;line-height:1.5;color:#17344f;white-space:pre-line;";
+    alert.style.cssText = "padding:10px 12px;border-radius:12px;background:rgba(248,252,255,.96);font-size:11px;line-height:1.5;color:#17344f;white-space:pre-line;";
 
     section.append(heading, helper, confirmation, alert);
-    panel.appendChild(section);
+    footer.appendChild(section);
 
     let persistenceEnabled = data.control.persistenceEnabled;
     let controlRevision = data.control.revision;
     let pending = false;
-    let themePending = false;
+    let optimisticPreviousThemeId = null;
     let controlRequestTimeout = null;
     const themeEndpoint = data.control.endpoint.slice(0, -"/v1/persistence".length) + "/v1/theme";
+    const userThemeEndpoint = data.control.endpoint.slice(0, -"/v1/persistence".length) + "/v1/user-theme";
     const newRequestId = () => {
       const bytes = new Uint8Array(16);
       globalThis.crypto.getRandomValues(bytes);
@@ -980,22 +1574,285 @@ export function buildSkinMenuScript({
       controlRequest = null;
       return cleared;
     };
-    const queueControlRequest = (request) => {
-      if (controlRequest !== null) return false;
+    let availableUpdate = null;
+    const paintUpdateState = (state, latestVersion = null) => {
+      assertCurrent();
+      if (state === "checking") {
+        versionText.textContent = "正在检查 GitHub…";
+        updateButton.textContent = "检查中";
+        updateButton.disabled = true;
+      } else if (state === "latest") {
+        versionText.textContent = "v" + data.currentVersion + " 已是最新版";
+        updateButton.textContent = "再次检查";
+        updateButton.disabled = false;
+      } else if (state === "available") {
+        versionText.textContent = "发现新版本 v" + latestVersion;
+        updateButton.textContent = "复制更新指令";
+        updateButton.disabled = false;
+      } else if (state === "error") {
+        versionText.textContent = "暂时无法检查更新";
+        updateButton.textContent = "重新检查";
+        updateButton.disabled = false;
+      } else {
+        versionText.textContent = "当前版本 v" + data.currentVersion;
+        updateButton.textContent = "检查更新";
+        updateButton.disabled = false;
+      }
+    };
+    const exactUpdateKeys = (value, expected) => {
+      if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+      const keys = Object.keys(value).sort();
+      const sorted = [...expected].sort();
+      return keys.length === sorted.length && keys.every((key, index) => key === sorted[index]);
+    };
+    const stableVersion = /^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$/;
+    const receiveUpdateCheckResult = (result) => {
+      assertCurrent();
+      const pendingRequest = controlRequest;
+      if (
+        pendingRequest?.action !== "check-update"
+        || result?.status === undefined
+        || !["latest", "update-available", "error"].includes(result.status)
+      ) return false;
+      const expectedKeys = result.status === "error"
+        ? ["schemaVersion", "requestId", "generation", "status", "currentVersion"]
+        : ["schemaVersion", "requestId", "generation", "status", "currentVersion", "latestVersion", "releaseUrl"];
+      if (
+        !exactUpdateKeys(result, expectedKeys)
+        || result.schemaVersion !== 1
+        || result.requestId !== pendingRequest.requestId
+        || result.generation !== pendingRequest.generation
+        || result.generation !== generation
+        || result.currentVersion !== data.currentVersion
+      ) return false;
+      if (result.status !== "error") {
+        const expectedReleaseUrl =
+          "https://github.com/HeiGeAi/heige-codex-skin-studio/releases/tag/v" + result.latestVersion;
+        if (!stableVersion.test(result.latestVersion) || result.releaseUrl !== expectedReleaseUrl) return false;
+      }
+      clearControlRequest();
+      if (result.status === "latest") {
+        availableUpdate = null;
+        paintUpdateState("latest");
+        showAlert("当前已经是最新版本。", "success");
+      } else if (result.status === "update-available") {
+        availableUpdate = {
+          currentVersion: result.currentVersion,
+          latestVersion: result.latestVersion,
+          releaseUrl: result.releaseUrl,
+        };
+        paintUpdateState("available", result.latestVersion);
+        showAlert("发现新版本，复制更新指令后粘贴到 Codex 对话中即可。", "success");
+      } else {
+        availableUpdate = null;
+        paintUpdateState("error");
+        showAlert("暂时无法连接 GitHub，请稍后重试。");
+      }
+      return true;
+    };
+    runtime.receiveUpdateCheckResult = receiveUpdateCheckResult;
+    const removeUserThemeRow = (themeId) => {
+      document.querySelector('[data-heige-role="user-theme-row"][data-heige-theme-id="' + themeId + '"]')?.remove();
+      rows.get(themeId)?.remove();
+      rows.delete(themeId);
+      const index = themes.findIndex((candidate) => candidate.id === themeId);
+      if (index >= 0) themes.splice(index, 1);
+      if (customGrid.childElementCount === 0 && !customRow) customSection.hidden = true;
+    };
+    const receiveThemeSelectionResult = (result) => {
+      assertCurrent();
+      const pendingRequest = controlRequest;
+      if (
+        pendingRequest?.action !== "set-theme" &&
+        pendingRequest?.action !== "publish-user-theme" &&
+        pendingRequest?.action !== "delete-user-theme"
+      ) return false;
+      if (
+        result === null
+        || typeof result !== "object"
+        || Array.isArray(result)
+        || result.schemaVersion !== 1
+        || result.requestId !== pendingRequest.requestId
+        || typeof result.persistenceEnabled !== "boolean"
+        || !isRevision(result.revision)
+        || result.revision < pendingRequest.expectedRevision
+        || result.revision < controlRevision
+      ) return false;
+      if (pendingRequest.action === "set-theme") {
+        if (result.themeId !== pendingRequest.themeId) return false;
+      } else if (typeof result.themeId !== "string" || result.themeId.length === 0) {
+        return false;
+      }
+      const keys = Object.keys(result).sort();
+      const expectedKeys = ["persistenceEnabled", "requestId", "revision", "schemaVersion", "themeId"];
+      if (
+        keys.length !== expectedKeys.length
+        || keys.some((key, index) => key !== expectedKeys[index])
+      ) return false;
+      clearControlRequest();
+      persistenceEnabled = result.persistenceEnabled;
+      controlRevision = result.revision;
+      optimisticPreviousThemeId = null;
+      themePending = false;
+      for (const item of rows.values()) item.disabled = false;
+      if (pendingRequest.action === "delete-user-theme") {
+        removeUserThemeRow(pendingRequest.themeId);
+        if (result.themeId === data.nativeSel) clearTheme(true, false);
+        else setTheme(result.themeId, true, false);
+        paintSaveState("saved", "已删除");
+        showAlert("自定义主题已从启动器删除。", "success");
+      } else if (pendingRequest.action === "publish-user-theme") {
+        const source = {
+          name: pendingRequest.name,
+          dataUrl: pendingRequest.image,
+          colors: pendingRequest.colors,
+          appearance: currentCustom?.appearance,
+        };
+        if (!source.dataUrl || !source.colors) {
+          source.name = source.name || currentCustom?.name;
+          source.dataUrl = source.dataUrl || currentCustom?.dataUrl;
+          source.colors = source.colors || currentCustom?.colors;
+          source.appearance = source.appearance || currentCustom?.appearance;
+        }
+        if (source.dataUrl && source.colors) {
+          upsertPublishedUserTheme(source, result.themeId);
+          setTheme(result.themeId, true, false);
+        } else {
+          removeLegacyCustomRow();
+          writeSelected(result.themeId);
+          document.documentElement.dataset.heigeCodexSkin = result.themeId;
+          paint(result.themeId);
+          paintCurrentTheme(result.themeId);
+        }
+        paintSaveState("saved", "已保存");
+        showAlert("自定义主题已保存到启动器。", "success");
+      } else {
+        renderThemeSelection(result.themeId, true, false);
+        paintSaveState("saved", "已保存");
+        showAlert("主题选择已保存。", "success");
+      }
+      paintPersistence();
+      return true;
+    };
+    runtime.receiveThemeSelectionResult = receiveThemeSelectionResult;
+    const queueUpdateCheck = () => {
+      assertCurrent();
+      if (controlRequest !== null) {
+        showAlert("请等待当前操作完成后再检查更新。");
+        return false;
+      }
+      const request = {
+        schemaVersion: 1,
+        requestId: newRequestId(),
+        action: "check-update",
+        capability: data.control.token,
+        generation,
+      };
       controlRequest = request;
+      availableUpdate = null;
+      hideAlert();
+      paintUpdateState("checking");
       controlRequestTimeout = later(() => {
         if (controlRequest?.requestId !== request.requestId) return;
         clearControlRequest();
-        if (request.action === "set-persistence") {
+        paintUpdateState("error");
+        showAlert("后台控制器未返回检查结果，请重试。");
+      }, 15000);
+      return true;
+    };
+    const updateInstruction = () => [
+      "请帮我更新 HeiGe Codex Skin Studio。",
+      "",
+      "项目地址：https://github.com/HeiGeAi/heige-codex-skin-studio",
+      "当前安装版本：v" + availableUpdate.currentVersion,
+      "检测到最新版本：v" + availableUpdate.latestVersion,
+      "发布页面：" + availableUpdate.releaseUrl,
+      "",
+      "请先检查本机现有安装，再按项目 README 的最新版安装流程完成更新。",
+      "保留现有主题、宠物和常驻设置，更新后运行项目测试并做一次真实启动验证。",
+      "不要修改 Codex 的 app.asar，也不要覆盖与本项目无关的用户配置。",
+    ].join("\\n");
+    const copyUpdateInstruction = async () => {
+      assertCurrent();
+      const text = updateInstruction();
+      try {
+        if (!navigator.clipboard?.writeText) throw new Error("Clipboard API unavailable");
+        await navigator.clipboard.writeText(text);
+        assertCurrent();
+        showAlert("更新指令已复制，请粘贴到 Codex 对话中执行。", "success");
+        return true;
+      } catch {}
+      let textarea = null;
+      try {
+        assertCurrent();
+        textarea = document.createElement("textarea");
+        textarea.value = text;
+        textarea.setAttribute("readonly", "");
+        textarea.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0;";
+        document.body.appendChild(textarea);
+        textarea.focus();
+        textarea.select();
+        if (document.execCommand?.("copy") !== true) throw new Error("copy command failed");
+        showAlert("更新指令已复制，请粘贴到 Codex 对话中执行。", "success");
+        return true;
+      } catch {
+        if (isCurrent()) showAlert("复制失败，请手动复制项目地址。");
+        return false;
+      } finally {
+        textarea?.remove();
+      }
+    };
+    listen(updateButton, "click", () => {
+      if (availableUpdate === null) queueUpdateCheck();
+      else void copyUpdateInstruction();
+    });
+    const renderThemeSelection = (themeId, persist = false, broadcast = false) => {
+      if (themeId === data.customId) {
+        const custom = currentCustom ?? loadCustom();
+        if (custom) applyCustomTheme(custom, persist, broadcast);
+        return;
+      }
+      if (themeId === data.nativeSel) clearTheme(persist, broadcast);
+      else setTheme(themeId, persist, broadcast);
+    };
+    const rollbackOptimisticTheme = () => {
+      if (optimisticPreviousThemeId === null) return;
+      const previousThemeId = optimisticPreviousThemeId;
+      optimisticPreviousThemeId = null;
+      renderThemeSelection(previousThemeId, false, false);
+    };
+    const queueControlRequest = (request) => {
+      if (controlRequest !== null) {
+        if (
+          controlRequest.action !== "set-theme"
+          || request.action !== "set-theme"
+          || controlRequest.expectedRevision !== request.expectedRevision
+        ) return false;
+        clearControlRequest();
+      }
+      controlRequest = request;
+      // 常驻 CDP 兜底不宜拖太久；主题 / 用户主题发布仍保留较长窗口。
+      const fallbackTimeoutMs = request.action === "set-persistence" ? 20_000 : 60_000;
+      controlRequestTimeout = later(() => {
+        if (controlRequest?.requestId !== request.requestId) return;
+        const timedOut = controlRequest;
+        clearControlRequest();
+        if (timedOut.action === "set-persistence") {
           pending = false;
           closeConfirmation({ restoreFocus: true });
           paintPersistence();
+        } else if (timedOut.action === "delete-user-theme") {
+          paintSaveState("error", "未删除，请重试");
+          themePending = false;
+          for (const item of rows.values()) item.disabled = false;
         } else {
+          rollbackOptimisticTheme();
+          paintSaveState("error", "未保存，请重试");
           themePending = false;
           for (const item of rows.values()) item.disabled = false;
         }
         showAlert("后台控制器未确认，请重试");
-      }, 15000);
+      }, fallbackTimeoutMs);
       showAlert("正在等待后台确认…", "success");
       return true;
     };
@@ -1003,10 +1860,12 @@ export function buildSkinMenuScript({
     requestThemeSelection = async (themeId) => {
       assertCurrent();
       const currentThemeId = document.documentElement.dataset.heigeCodexSkin ?? data.nativeSel;
-      if (themePending || themeId === currentThemeId) return false;
+      if (themeId === currentThemeId) return false;
+      // HTTP 进行中禁止重入；已排队 CDP 兜底时允许合并到最新主题选择。
+      if (themePending && controlRequest?.action !== "set-theme") return false;
       if (
         themeId !== data.nativeSel &&
-        !data.themes.some((theme) => theme.id === themeId)
+        !themes.some((theme) => theme.id === themeId)
       ) return false;
       const requestRevision = controlRevision;
       const fallbackRequest = {
@@ -1017,12 +1876,19 @@ export function buildSkinMenuScript({
         expectedRevision: requestRevision,
         themeId,
       };
+      if (optimisticPreviousThemeId === null) {
+        optimisticPreviousThemeId = currentThemeId;
+      }
+      const savingStartedAt = Date.now();
+      paintSaveState("saving", "正在保存启动器主题…");
+      renderThemeSelection(themeId, false, false);
       themePending = true;
       let queued = false;
       hideAlert();
       for (const item of rows.values()) item.disabled = true;
       const abortController = childController();
-      const timeoutId = later(() => abortController.abort(), 3000);
+      // 主题提交含进程探测与校验，3s 过短会误走 CDP 兜底并触发 reinject，把打开中的主题中心拆掉。
+      const timeoutId = later(() => abortController.abort(), 15000);
       try {
         const response = await fetch(themeEndpoint, {
           method: "POST",
@@ -1035,7 +1901,11 @@ export function buildSkinMenuScript({
             "Content-Type": "application/json",
             "X-HeiGe-Control-Token": data.control.token,
           },
-          body: JSON.stringify({ revision: requestRevision, themeId }),
+          body: JSON.stringify({
+            revision: requestRevision,
+            themeId,
+            requestId: fallbackRequest.requestId,
+          }),
           signal: abortController.signal,
         });
         assertCurrent();
@@ -1054,6 +1924,9 @@ export function buildSkinMenuScript({
           const message = typeof body?.message === "string" && body.message.length <= 160
             ? body.message
             : "后台拒绝了主题选择，界面未更改";
+          if (controlRequest?.action === "set-theme") clearControlRequest();
+          rollbackOptimisticTheme();
+          paintSaveState("error", "未保存，请重试");
           showAlert(message);
           return false;
         }
@@ -1068,28 +1941,252 @@ export function buildSkinMenuScript({
           throw new Error("后台未确认主题选择，界面未更改");
         }
         controlRevision = body.revision;
+        if (controlRequest?.action === "set-theme") clearControlRequest();
         publish("persistence", { enabled: persistenceEnabled, revision: controlRevision });
-        if (themeId === data.nativeSel) clearTheme(true, true);
-        else setTheme(themeId, true, true);
-        showAlert("主题选择已保存。", "success");
+        optimisticPreviousThemeId = null;
+        // 先落盘；「正在保存」再亮满最短时长，避免幂等路径一闪而过。
+        renderThemeSelection(themeId, true, true);
+        const confirmedExisting = body.revision === requestRevision;
+        const savedLabel = confirmedExisting ? "已确认启动器主题" : "已保存";
+        const savedAlert = confirmedExisting
+          ? "已恢复启动器主题（状态未变）。自定义图片仍只在本机快捷槽。"
+          : "主题选择已保存。";
+        const remainingMs = Math.max(0, 450 - (Date.now() - savingStartedAt));
+        if (remainingMs === 0) {
+          paintSaveState("saved", savedLabel);
+          showAlert(savedAlert, "success");
+        } else {
+          later(() => {
+            if (!isCurrent()) return;
+            paintSaveState("saved", savedLabel);
+            showAlert(savedAlert, "success");
+          }, remainingMs);
+        }
         return true;
       } catch (error) {
         if (isCurrent()) {
+          // 与 HTTP 使用同一 requestId，后端可合并进行中的提交，避免超时后重复 CAS/重注入。
           queued = queueControlRequest(fallbackRequest);
-          if (!queued) showAlert(safeClientError(error));
+          if (!queued) {
+            rollbackOptimisticTheme();
+            paintSaveState("error", "未保存，请重试");
+            showAlert(safeClientError(error));
+          }
         }
         return false;
       } finally {
         clearLater(timeoutId);
         trackedControllers.delete(abortController);
-        if (isCurrent()) {
-          if (!queued) {
-            themePending = false;
-            for (const item of rows.values()) item.disabled = false;
-          }
+        if (!isCurrent()) return;
+        // 排队等待 ACK 时保持 themePending（阻止 tick reinject），但恢复主题行以便合并选择。
+        if (queued) {
+          for (const item of rows.values()) item.disabled = false;
+          return;
         }
+        themePending = false;
+        for (const item of rows.values()) item.disabled = false;
       }
     };
+
+    publishUserThemeToLauncher = async (theme) => {
+      assertCurrent();
+      if (!theme?.dataUrl || !theme?.colors || !theme?.name) {
+        showUploadAlert("自定义主题数据无效");
+        return false;
+      }
+      const requestRevision = controlRevision;
+      const requestId = newRequestId();
+      const fallbackRequest = {
+        schemaVersion: 1,
+        requestId,
+        action: "publish-user-theme",
+        capability: data.control.token,
+        expectedRevision: requestRevision,
+        name: theme.name,
+        image: theme.dataUrl,
+        colors: theme.colors,
+      };
+      paintSaveState("saving", "正在保存启动器主题…");
+      themePending = true;
+      hideAlert();
+      hideUploadAlert();
+      showUploadAlert("正在写入启动器主题库…", "success");
+      for (const item of rows.values()) item.disabled = true;
+      const abortController = childController();
+      const timeoutId = later(() => abortController.abort(), 30000);
+      let queued = false;
+      try {
+        const response = await fetch(userThemeEndpoint, {
+          method: "POST",
+          mode: "cors",
+          cache: "no-store",
+          credentials: "omit",
+          redirect: "error",
+          referrerPolicy: "no-referrer",
+          headers: {
+            "Content-Type": "application/json",
+            "X-HeiGe-Control-Token": data.control.token,
+          },
+          body: JSON.stringify({
+            revision: requestRevision,
+            requestId,
+            name: theme.name,
+            image: theme.dataUrl,
+            colors: theme.colors,
+          }),
+          signal: abortController.signal,
+        });
+        assertCurrent();
+        const body = await response.json();
+        assertCurrent();
+        if (!response.ok) {
+          const message = typeof body?.message === "string" && body.message.length <= 160
+            ? body.message
+            : "后台拒绝写入自定义主题";
+          paintSaveState("error", "未保存，请重试");
+          showUploadAlert(message);
+          showAlert(message);
+          return false;
+        }
+        if (
+          body?.ok !== true ||
+          typeof body.themeId !== "string" ||
+          body.persistenceEnabled !== persistenceEnabled ||
+          !isRevision(body.revision) ||
+          body.revision < requestRevision
+        ) {
+          throw new Error("后台未确认自定义主题写入");
+        }
+        controlRevision = body.revision;
+        publish("persistence", { enabled: persistenceEnabled, revision: controlRevision });
+        // 立刻 upsert 正式用户主题卡，不再等 reinject 才出现在「我的主题」。
+        upsertPublishedUserTheme(theme, body.themeId);
+        setTheme(body.themeId, true, true);
+        paintSaveState("saved", "已保存");
+        showUploadAlert("自定义主题已写入启动器，常驻/重启后可继续使用。", "success");
+        showAlert("自定义主题已保存到启动器。", "success");
+        return true;
+      } catch (error) {
+        if (isCurrent()) {
+          queued = queueControlRequest(fallbackRequest);
+          if (!queued) {
+            paintSaveState("error", "未保存，请重试");
+            showUploadAlert(safeClientError(error));
+            showAlert(safeClientError(error));
+          } else {
+            // 等待 ACK 期间保留本机快捷预览，避免「我的主题」先空一截。
+            currentCustom = theme;
+            ensureCustomRow(theme);
+            style.textContent = buildCustomCss(theme.dataUrl, theme.colors);
+            applyCodexAppearance(theme.appearance ?? appearanceFromColors(theme.colors));
+            paintCurrentTheme(data.customId);
+            showUploadAlert("正在等待后台确认写入启动器…", "success");
+          }
+        }
+        return false;
+      } finally {
+        clearLater(timeoutId);
+        trackedControllers.delete(abortController);
+        if (!isCurrent()) return;
+        if (queued) {
+          for (const item of rows.values()) item.disabled = false;
+          return;
+        }
+        themePending = false;
+        for (const item of rows.values()) item.disabled = false;
+      }
+    };
+
+    requestDeleteUserTheme = async (themeId) => {
+      assertCurrent();
+      if (typeof themeId !== "string" || themeId.length === 0) return false;
+      if (themePending || controlRequest !== null) {
+        showAlert("请等待当前操作完成后再删除。");
+        return false;
+      }
+      const requestRevision = controlRevision;
+      const requestId = newRequestId();
+      const fallbackRequest = {
+        schemaVersion: 1,
+        requestId,
+        action: "delete-user-theme",
+        capability: data.control.token,
+        expectedRevision: requestRevision,
+        themeId,
+      };
+      paintSaveState("saving", "正在删除启动器主题…");
+      themePending = true;
+      hideAlert();
+      for (const item of rows.values()) item.disabled = true;
+      const abortController = childController();
+      const timeoutId = later(() => abortController.abort(), 15000);
+      let queued = false;
+      try {
+        const response = await fetch(userThemeEndpoint, {
+          method: "POST",
+          mode: "cors",
+          cache: "no-store",
+          credentials: "omit",
+          redirect: "error",
+          referrerPolicy: "no-referrer",
+          headers: {
+            "Content-Type": "application/json",
+            "X-HeiGe-Control-Token": data.control.token,
+          },
+          body: JSON.stringify({
+            action: "delete",
+            revision: requestRevision,
+            requestId,
+            themeId,
+          }),
+          signal: abortController.signal,
+        });
+        assertCurrent();
+        const body = await response.json();
+        assertCurrent();
+        if (!response.ok || body?.ok !== true || !isRevision(body.revision)) {
+          const message = typeof body?.message === "string" && body.message.length <= 160
+            ? body.message
+            : "删除自定义主题失败";
+          paintSaveState("error", "未删除，请重试");
+          showAlert(message);
+          return false;
+        }
+        controlRevision = body.revision;
+        publish("persistence", { enabled: persistenceEnabled, revision: controlRevision });
+        removeUserThemeRow(themeId);
+        if (typeof body.themeId === "string") {
+          if (body.themeId === data.nativeSel) clearTheme(true, true);
+          else setTheme(body.themeId, true, true);
+        }
+        paintSaveState("saved", "已删除");
+        showAlert("自定义主题已从启动器删除。", "success");
+        return true;
+      } catch (error) {
+        if (isCurrent()) {
+          // Codex CSP 会拦本机 HTTP；与发布一样排队 CDP 兜底。
+          queued = queueControlRequest(fallbackRequest);
+          if (!queued) {
+            paintSaveState("error", "未删除，请重试");
+            showAlert(safeClientError(error));
+          } else {
+            showAlert("正在等待后台确认删除…", "success");
+          }
+        }
+        return false;
+      } finally {
+        clearLater(timeoutId);
+        trackedControllers.delete(abortController);
+        if (!isCurrent()) return;
+        if (queued) {
+          for (const item of rows.values()) item.disabled = false;
+          return;
+        }
+        themePending = false;
+        for (const item of rows.values()) item.disabled = false;
+      }
+    };
+
     const requestPersistence = async (target, restoreFocus = false) => {
       assertCurrent();
       if (pending || target === persistenceEnabled) return;
@@ -1113,7 +2210,8 @@ export function buildSkinMenuScript({
       hideAlert();
       paintPersistence();
       const abortController = childController();
-      const timeoutId = later(() => abortController.abort(), 3000);
+      // 开启常驻含计划任务注册与握手（Windows 35s）；15s 会在握手完成前 abort，排队 CDP 并误杀会话控制器。
+      const timeoutId = later(() => abortController.abort(), 45000);
       try {
         const response = await fetch(data.control.endpoint, {
           method: "POST",
@@ -1158,6 +2256,7 @@ export function buildSkinMenuScript({
           ) {
             controlRevision = body.revision;
           }
+          // 业务拒绝（含后台启动失败补偿）必须立刻可见，禁止再静默走 CDP 兜底。
           const message = typeof body?.message === "string" && body.message.length <= 160
             ? body.message
             : "后台拒绝了常驻设置，开关未更改";
@@ -1167,9 +2266,15 @@ export function buildSkinMenuScript({
         if (!isCurrent()) return;
         if (error?.message?.includes("后台响应无效")) {
           showAlert(error.message);
-        } else {
+        } else if (
+          error?.name === "AbortError" ||
+          /Failed to fetch|NetworkError|Load failed|CSP|blocked/i.test(String(error?.message ?? error))
+        ) {
+          // 仅超时/网络/CSP 才排队 CDP 兜底。
           queued = queueControlRequest(fallbackRequest);
           if (!queued) showAlert(safeClientError(error));
+        } else {
+          showAlert(safeClientError(error));
         }
       } finally {
         clearLater(timeoutId);
@@ -1185,10 +2290,20 @@ export function buildSkinMenuScript({
       if (value.revision <= controlRevision) return false;
       const cleared = clearControlRequest();
       if (cleared?.action === "set-persistence") pending = false;
-      if (cleared?.action === "set-theme") {
+      if (
+        cleared?.action === "set-theme" ||
+        cleared?.action === "publish-user-theme" ||
+        cleared?.action === "delete-user-theme"
+      ) {
+        if (cleared.action === "set-theme") rollbackOptimisticTheme();
+        paintSaveState(
+          "error",
+          cleared.action === "delete-user-theme" ? "未删除，请重试" : "未保存，请重试",
+        );
         themePending = false;
         for (const item of rows.values()) item.disabled = false;
       }
+      if (cleared?.action === "check-update") paintUpdateState("error");
       closeConfirmation({ restoreFocus: !confirmation.hidden });
       persistenceEnabled = value.enabled;
       controlRevision = value.revision;
@@ -1233,25 +2348,29 @@ export function buildSkinMenuScript({
   const readHidden = () => { assertCurrent(); try { return localStorage.getItem(data.hiddenKey) === "1"; } catch { return false; } };
   const writeHidden = (value) => { assertCurrent(); try { if (value) localStorage.setItem(data.hiddenKey, "1"); else localStorage.removeItem(data.hiddenKey); } catch {} };
   const FULL_BUTTON_CSS = button.style.cssText;
-  const MINI_BUTTON_CSS = "display:block;margin:0 auto;width:24px;height:24px;border:0;background:transparent;box-shadow:none;cursor:pointer;font-size:0;padding:0;-webkit-app-region:no-drag;";
+  const MINI_BUTTON_CSS = "width:24px;height:24px;min-width:24px;padding:0;border:0;background:transparent;box-shadow:none;cursor:pointer;font-size:0;-webkit-app-region:no-drag;";
   const setHidden = (value, persist = true, broadcast = true) => {
     assertCurrent();
     if (typeof value !== "boolean") return;
     const panelHadFocus = panel.contains(document.activeElement);
     if (value) setPanelOpen(false, { focusTrigger: panelHadFocus });
     hidden = value;
+    button.dataset.hidden = String(value);
     button.style.cssText = value ? MINI_BUTTON_CSS : FULL_BUTTON_CSS;
-    triggerGlyph.textContent = value ? "" : "\\u{1F3A8}";
-    triggerGlyph.style.cssText = value
+    triggerText.hidden = value;
+    triggerGlyph.hidden = value;
+    triggerPreview.style.cssText = value
       ? "display:block;margin:auto;width:10px;height:10px;border-radius:50%;background:#66788a;box-shadow:0 1px 4px rgba(0,0,0,.18);opacity:.55;"
       : "";
+    if (!value) paintCurrentTheme(document.documentElement.dataset.heigeCodexSkin ?? data.nativeSel);
     button.title = value ? "\\u663e\\u793a\\u6362\\u80a4\\u6309\\u94ae" : "HeiGe Codex Skin Studio";
+    button.setAttribute("aria-label", value ? "显示主题入口" : "打开主题中心");
     setPanelOpen(false);
     if (persist) writeHidden(value);
     if (broadcast) publish("menu-hidden", value);
   };
-  listen(button, "mouseenter", () => { if (hidden) { triggerGlyph.style.opacity = ".9"; triggerGlyph.style.transform = "scale(1.15)"; } });
-  listen(button, "mouseleave", () => { if (hidden) { triggerGlyph.style.opacity = ".55"; triggerGlyph.style.transform = "scale(1)"; } });
+  listen(button, "mouseenter", () => { if (hidden) { triggerPreview.style.opacity = ".9"; triggerPreview.style.transform = "scale(1.15)"; } });
+  listen(button, "mouseleave", () => { if (hidden) { triggerPreview.style.opacity = ".55"; triggerPreview.style.transform = "scale(1)"; } });
   const hideRow = row("\\u9690\\u85cf\\u6b64\\u6309\\u94ae", "rgba(0,0,0,.18)", () => setHidden(true), null, { role: "hide-trigger" });
   hideRow.style.borderTop = "1px solid rgba(0,0,0,.08)";
 
@@ -1281,7 +2400,7 @@ export function buildSkinMenuScript({
       || message.senderGeneration === generation
       || !Number.isSafeInteger(message.sequence)
       || message.sequence < 1
-      || !["theme", "menu-hidden", "persistence"].includes(message.kind)
+      || !["theme", "menu-hidden", "persistence", "readability", "transparency"].includes(message.kind)
     ) return null;
     if (message.kind === "theme") {
       if (
@@ -1289,10 +2408,14 @@ export function buildSkinMenuScript({
         || (
           message.value !== data.nativeSel
           && message.value !== data.customId
-          && !data.themes.some((theme) => theme.id === message.value)
+          && !themes.some((theme) => theme.id === message.value)
         )
       ) return null;
     } else if (message.kind === "menu-hidden") {
+      if (typeof message.value !== "boolean") return null;
+    } else if (message.kind === "transparency") {
+      if (!validTransparency(message.value)) return null;
+    } else if (message.kind === "readability") {
       if (typeof message.value !== "boolean") return null;
     } else if (
       !exactKeys(message.value, ["enabled", "revision"])
@@ -1318,6 +2441,10 @@ export function buildSkinMenuScript({
         setTheme(message.value, true, false);
       } else if (message.kind === "menu-hidden") {
         setHidden(message.value, true, false);
+      } else if (message.kind === "transparency") {
+        setTransparency(message.value, true, false);
+      } else if (message.kind === "readability") {
+        setReadability(message.value, true, false);
       } else {
         applyRemotePersistence(message.value);
       }
@@ -1332,11 +2459,19 @@ export function buildSkinMenuScript({
         else if (event.newValue === data.customId) {
           const custom = currentCustom ?? loadCustom();
           if (custom) applyCustomTheme(custom, false, false);
-        } else if (data.themes.some((theme) => theme.id === event.newValue)) {
+        } else if (themes.some((theme) => theme.id === event.newValue)) {
           setTheme(event.newValue, false, false);
         }
+      } else if (event.key === data.transparencyKey) {
+        const value = parseTransparency(event.newValue);
+        if (value !== null) setTransparency(value, false, false);
       } else if (event.key === data.hiddenKey && (event.newValue === "1" || event.newValue === null)) {
         setHidden(event.newValue === "1", false, false);
+      } else if (
+        event.key === data.readabilityKey
+        && (event.newValue === "0" || event.newValue === "1" || event.newValue === null)
+      ) {
+        setReadability(event.newValue !== "0", false, false);
       }
     } catch {}
   });
@@ -1344,14 +2479,17 @@ export function buildSkinMenuScript({
   listen(button, "click", () => {
     assertCurrent();
     if (hidden) { setHidden(false); return; }
-    setPanelOpen(panel.style.display === "none");
+    setPanelOpen(backdrop.hidden);
   });
 
-  root.append(button, panel, picker);
+  root.append(button, backdrop, picker);
   document.body.appendChild(root);
-  // 自动补针只允许恢复不进入正式 state 的本机快捷图片。
-  // 正式主题与原生界面始终服从 controller 传入的 activeId。
+  // 正式主题始终服从 controller 的 activeId；旧版 custom-upload 快捷槽仅在原生态下作兼容恢复。
   const restore = () => {
+    if (data.activeId !== null) {
+      setTheme(data.activeId, true, false);
+      return;
+    }
     if (data.preferStored) {
       const sel = readSelected();
       if (sel === data.customId) {
@@ -1359,11 +2497,12 @@ export function buildSkinMenuScript({
         if (custom) { applyCustomTheme(custom, false, false); return; }
       }
     }
-    if (data.activeId === null) clearTheme(true, false);
-    else setTheme(data.activeId, true, false);
+    clearTheme(true, false);
   };
   restore();
   if (readHidden()) setHidden(true, false, false);
+  // reinject 会销毁弹窗；若切换主题过程中被误修复，恢复打开态，避免「还没切完就关了」。
+  else if (readPanelOpen()) setPanelOpen(true);
 
   // 供脚本化调用与测试：window.__heigeCodexSkin.importFromDataUrl(dataUrl, name)
   statusSnapshot = () => {
@@ -1377,10 +2516,28 @@ export function buildSkinMenuScript({
       mode: themeId === null ? "native" : "active",
       persistenceEnabled: persistence?.persistenceEnabled ?? false,
       revision: persistence?.revision ?? 0,
+      themeTransitionPending: themePending === true ||
+        controlRequest?.action === "set-theme" ||
+        controlRequest?.action === "publish-user-theme" ||
+        controlRequest?.action === "delete-user-theme",
       controlRequest: controlRequest === null ? null : { ...controlRequest },
     };
   };
-  window.__heigeCodexSkin = { generation, importFromDataUrl, setTheme, clearTheme, deleteCustom, setHidden, getPersistenceState };
+  window.__heigeCodexSkin = {
+    generation,
+    importFromDataUrl,
+    setTheme,
+    clearTheme,
+    deleteCustom,
+    setHidden,
+    setReadability,
+    setTransparency,
+    get state() {
+      assertCurrent();
+      return { transparency, readabilityEnabled };
+    },
+    getPersistenceState,
+  };
   return true;
 })()`;
 }

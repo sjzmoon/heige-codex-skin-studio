@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { chmod, mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import {
+  launchMacosAppExecutable,
   readMacCdpProcess,
   requestNormalQuit,
   runLifecycleActionFile,
@@ -19,6 +20,7 @@ import {
 const run = promisify(execFile);
 const repositoryRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const wrapperPath = join(repositoryRoot, "scripts", "lib", "run-cli.zsh");
+const launcherWrapperPath = join(repositoryRoot, "scripts", "launch-skin.command");
 
 async function fakeNode(path, version = "v24.14.0") {
   await mkdir(dirname(path), { recursive: true });
@@ -41,6 +43,23 @@ async function fakeApp(home, { relativeNode = "Contents/Resources/cua_node/bin/n
   await fakeNode(join(appPath, relativeNode), version);
   return appPath;
 }
+
+test("the Finder launcher wrapper preserves failures and passes alert text only through argv", async () => {
+  const [source, info] = await Promise.all([
+    readFile(launcherWrapperPath, "utf8"),
+    stat(launcherWrapperPath),
+  ]);
+  assert.equal(info.mode & 0o777, 0o755);
+  assert.match(
+    source,
+    /launcher-apply[\s\\]+--launcher-version "\$VERSION"[\s\\]+"\$\{APP_ARGS\[@\]\}"[\s\\]+--port "\$PORT"/,
+  );
+  assert.match(source, /set \+e[\s\S]*STATUS=\$\?[\s\S]*set -e/);
+  assert.match(source, /MESSAGE="\$\{MESSAGE\[1,1200\]\}"/);
+  assert.match(source, /\/usr\/bin\/osascript -l JavaScript -e 'function run\(argv\)/);
+  assert.match(source, /-- "\$MESSAGE" "HeiGe 皮肤启动器"/);
+  assert.doesNotMatch(source, /osascript[^\n]*-e "[^\n]*\$MESSAGE/);
+});
 
 test("run-cli accepts a validated explicit app whose path contains Chinese and spaces", async (t) => {
   const home = await mkdtemp(join(tmpdir(), "用户 空格-"));
@@ -178,6 +197,7 @@ test("lifecycle action files require mode 0600 before any process action", async
   const root = await mkdtemp(join(tmpdir(), "heige-lifecycle-mode-"));
   const path = join(root, "action.json");
   await writeFile(path, JSON.stringify({}), { mode: 0o644 });
+  await chmod(path, 0o644);
   const calls = [];
   await assert.rejects(
     runLifecycleActionFile(path, { requestQuit: async () => calls.push("quit") }),
@@ -209,6 +229,12 @@ test("lifecycle helper quits and launches only the recorded exact process identi
     requestQuit: async (input) => calls.push(["quit", input]),
     launchApp: async (input) => calls.push(["launch", input]),
     wait: async () => {},
+    waitForPort: async () => {},
+    readCdpProcess: async () => ({
+      ...processIdentity,
+      pid: 5252,
+      startedAt: "Fri Jul 17 12:01:00 2026",
+    }),
   });
   assert.deepEqual(result, { launchMode: "cdp", port: 9341, restarted: true });
   assert.equal(calls[0][0], "quit");
@@ -233,6 +259,38 @@ test("the default normal quit request is PID-bound and never addresses a bundle 
   assert.equal(calls[0][0], "/usr/bin/osascript");
   assert.equal(calls[0][1].at(-1), "4242");
   assert.doesNotMatch(calls[0][1].join(" "), /com\.openai\.codex|application id/i);
+});
+
+test("the default macOS launcher directly spawns the exact app executable", async () => {
+  const calls = [];
+  const child = new EventEmitter();
+  child.pid = 5252;
+  child.unref = () => calls.push(["unref"]);
+  const launched = launchMacosAppExecutable({
+    appPath: "/Applications/ChatGPT.app",
+    args: [
+      "--remote-debugging-address=127.0.0.1",
+      "--remote-debugging-port=9341",
+    ],
+  }, {
+    spawnImpl: (command, args, options) => {
+      calls.push(["spawn", command, args, options]);
+      queueMicrotask(() => child.emit("spawn"));
+      return child;
+    },
+  });
+
+  assert.deepEqual(await launched, { pid: 5252 });
+  assert.deepEqual(calls, [
+    ["spawn",
+      "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT",
+      [
+        "--remote-debugging-address=127.0.0.1",
+        "--remote-debugging-port=9341",
+      ],
+      { detached: true, shell: false, stdio: "ignore" }],
+    ["unref"],
+  ]);
 });
 
 test("lifecycle compensation accepts inherited CDP listener FDs inside the exact app tree", async () => {
@@ -409,6 +467,11 @@ test("a detached restart can run only the exact allowlisted CLI continuation aft
       themeId: "miku-488137",
     },
   });
+  const launchedProcess = {
+    ...processIdentity,
+    pid: 5252,
+    startedAt: "Fri Jul 17 12:01:00 2026",
+  };
   let probes = 0;
   const calls = [];
   const result = await runLifecycleActionFile(path, {
@@ -417,6 +480,10 @@ test("a detached restart can run only the exact allowlisted CLI continuation aft
     launchApp: async () => calls.push("launch"),
     wait: async () => {},
     waitForPort: async (port) => calls.push(["port", port]),
+    readCdpProcess: async (input) => {
+      calls.push(["owner", input]);
+      return launchedProcess;
+    },
     runAfterLaunch: async (input) => calls.push(["after", input]),
   });
   assert.deepEqual(result, {
@@ -425,9 +492,15 @@ test("a detached restart can run only the exact allowlisted CLI continuation aft
     restarted: true,
     continuation: "apply",
   });
-  assert.deepEqual(calls.slice(-2), [
+  assert.deepEqual(calls.slice(-3), [
     ["port", 9341],
+    ["owner", {
+      appPath: "/Applications/ChatGPT.app",
+      port: 9341,
+    }],
     ["after", {
+      // appPath 随动作传给续作，产品身份由它反推（WorkBuddy 的续作要补 --app）
+      appPath: "/Applications/ChatGPT.app",
       command: "apply",
       cliPath: "/trusted/src/cli.mjs",
       nodePath: "/trusted/node",
@@ -449,6 +522,133 @@ test("a detached restart can run only the exact allowlisted CLI continuation aft
     completedAt: sidecar.completedAt,
   });
   assert.equal((await stat(`${path}.result.json`)).mode & 0o777, 0o600);
+});
+
+test("a launcher continuation carries its exact Bundle version into the trusted CLI argv", async () => {
+  const root = await mkdtemp(join(tmpdir(), "heige-launcher-continuation-"));
+  const path = join(root, "action.json");
+  const launchedProcess = {
+    pid: 5252,
+    executablePath: "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT",
+    startedAt: "Fri Jul 17 12:01:00 2026",
+  };
+  await writeLifecycleActionFile(path, {
+    process: null,
+    appPath: "/Applications/ChatGPT.app",
+    launchMode: "cdp",
+    port: 9341,
+    afterLaunch: {
+      command: "launcher-apply",
+      launcherVersion: "5.5.4",
+      cliPath: "/trusted/src/cli.mjs",
+      nodePath: "/trusted/node",
+      port: 9341,
+      themeId: "miku-488137",
+    },
+  });
+  const calls = [];
+  const result = await runLifecycleActionFile(path, {
+    launchApp: async () => calls.push("launch"),
+    waitForPort: async () => {},
+    readCdpProcess: async () => launchedProcess,
+    runAfterLaunch: async (input) => calls.push(input),
+  });
+  assert.equal(result.continuation, "launcher-apply");
+  assert.deepEqual(calls.at(-1), {
+    appPath: "/Applications/ChatGPT.app",
+    command: "launcher-apply",
+    launcherVersion: "5.5.4",
+    cliPath: "/trusted/src/cli.mjs",
+    nodePath: "/trusted/node",
+    port: 9341,
+    themeId: "miku-488137",
+  });
+});
+
+test("an asynchronous launcher lifecycle failure is recorded in the bounded launcher log", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "heige-launcher-lifecycle-log-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(root, "action.json");
+  const processIdentity = {
+    pid: 4242,
+    executablePath: "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT",
+    startedAt: "Fri Jul 17 12:00:00 2026",
+  };
+  await writeLifecycleActionFile(path, {
+    process: processIdentity,
+    appPath: "/Applications/ChatGPT.app",
+    launchMode: "cdp",
+    port: 9341,
+    afterLaunch: {
+      command: "launcher-apply",
+      launcherVersion: "5.5.4",
+      cliPath: "/trusted/src/cli.mjs",
+      nodePath: "/trusted/node",
+      port: 9341,
+      themeId: "miku-488137",
+    },
+  });
+
+  await assert.rejects(runLifecycleActionFile(path, {
+    readProcessIdentity: async () => processIdentity,
+    requestQuit: async () => {},
+    wait: async () => {},
+    maxWaitAttempts: 1,
+  }), /未正常退出/);
+
+  const logPath = join(root, "launcher.log");
+  const entry = JSON.parse((await readFile(logPath, "utf8")).trim());
+  assert.equal(entry.level, "error");
+  assert.equal(entry.event, "launcher.lifecycle");
+  assert.match(entry.message, /未正常退出/);
+  assert.equal((await stat(logPath)).mode & 0o777, 0o600);
+});
+
+test("the Finder launcher waits longer than thirty seconds for Codex to quit normally", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "heige-launcher-patient-quit-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(root, "action.json");
+  const original = {
+    pid: 4242,
+    executablePath: "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT",
+    startedAt: "Fri Jul 17 12:00:00 2026",
+  };
+  const launched = {
+    pid: 5252,
+    executablePath: original.executablePath,
+    startedAt: "Fri Jul 17 12:01:00 2026",
+  };
+  await writeLifecycleActionFile(path, {
+    process: original,
+    appPath: "/Applications/ChatGPT.app",
+    launchMode: "cdp",
+    port: 9341,
+    afterLaunch: {
+      command: "launcher-apply",
+      launcherVersion: "5.5.4",
+      cliPath: "/trusted/src/cli.mjs",
+      nodePath: "/trusted/node",
+      port: 9341,
+      themeId: "miku-488137",
+    },
+  });
+  let processProbes = 0;
+  const result = await runLifecycleActionFile(path, {
+    readProcessIdentity: async (pid) => {
+      if (pid === original.pid) return ++processProbes <= 121 ? original : null;
+      return launched;
+    },
+    requestQuit: async () => {},
+    wait: async () => {},
+    launchApp: async () => {},
+    waitForPort: async () => {},
+    readCdpProcess: async () => launched,
+    runAfterLaunch: async () => true,
+  });
+
+  assert.equal(result.restarted, true);
+  assert.equal(result.continuation, "launcher-apply");
+  assert.ok(processProbes > 120, "launcher should outwait the old thirty-second limit");
 });
 
 test("a detached lifecycle action rejects the removed persistence-enable continuation", async () => {
@@ -541,6 +741,7 @@ test("a failed detached continuation restores the exact native prestate and reth
     ["launch", ["--remote-debugging-address=127.0.0.1", "--remote-debugging-port=9341"]],
     ["port", 9341],
     ["cdp-process", 9341],
+    ["cdp-process", 9341],
     ["process", 5252],
     ["quit", 5252],
     ["process", 5252],
@@ -566,6 +767,17 @@ test("a failed detached continuation restores the exact native prestate and reth
     error: {
       code: "CONTINUATION_FAILED_COMPENSATED",
       message: "皮肤应用失败，已恢复启动前状态。",
+    },
+    stage: "compensated",
+    diagnostics: {
+      launchMode: "cdp",
+      hadOriginalProcess: true,
+      oldProcessExited: true,
+      launchStarted: true,
+      portReady: true,
+      processVerified: true,
+      continuationStarted: true,
+      compensationAttempted: true,
     },
     completedAt: sidecar.completedAt,
   });
@@ -623,6 +835,7 @@ test("a failed detached continuation restores the exact closed prestate and reth
     ["launch", ["--remote-debugging-address=127.0.0.1", "--remote-debugging-port=9341"]],
     ["port", 9341],
     ["cdp-process", 9341],
+    ["cdp-process", 9341],
     ["process", 5252],
     ["quit", 5252],
     ["process", 5252],
@@ -672,6 +885,17 @@ test("a detached compensation failure preserves both errors and writes only a sa
   const sidecar = JSON.parse(sidecarText);
   assert.equal(sidecar.outcome, "failed");
   assert.equal(sidecar.compensated, false);
+  assert.equal(sidecar.stage, "compensating");
+  assert.deepEqual(sidecar.diagnostics, {
+    launchMode: "cdp",
+    hadOriginalProcess: false,
+    oldProcessExited: true,
+    launchStarted: true,
+    portReady: true,
+    processVerified: true,
+    continuationStarted: true,
+    compensationAttempted: true,
+  });
   assert.deepEqual(sidecar.error, {
     code: "CONTINUATION_COMPENSATION_FAILED",
     message: "皮肤应用失败，且未能确认已恢复启动前状态。",
@@ -700,6 +924,11 @@ test("a launch-only action starts a closed Codex without issuing a quit request"
     requestQuit: async () => calls.push("quit"),
     launchApp: async () => calls.push("launch"),
     waitForPort: async () => calls.push("port"),
+    readCdpProcess: async () => ({
+      pid: 5252,
+      executablePath: "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT",
+      startedAt: "Fri Jul 17 12:01:00 2026",
+    }),
     runAfterLaunch: async () => calls.push("after"),
   });
   assert.equal(result.continuation, "apply");
@@ -839,8 +1068,38 @@ test("macOS launcher defaults to the stored theme and uses an explicit theme onl
     "--port",
     "9341",
   ]);
+  await run("/bin/zsh", [launcher, "--restart"], {
+    env: { PATH: "/usr/bin:/bin", HEIGE_CAPTURE: capture },
+  });
+  assert.deepEqual((await readFile(capture, "utf8")).trim().split("\n"), [
+    "apply",
+    "--restart",
+    "--prefer-stored",
+    "--port",
+    "9341",
+  ]);
+
+  await run("/bin/zsh", [launcher, "--restart", "genshin-night"], {
+    env: { PATH: "/usr/bin:/bin", HEIGE_CAPTURE: capture },
+  });
+  assert.deepEqual((await readFile(capture, "utf8")).trim().split("\n"), [
+    "apply",
+    "--restart",
+    "--theme",
+    "genshin-night",
+    "--port",
+    "9341",
+  ]);
+
   await assert.rejects(
     run("/bin/zsh", [launcher, "one", "two"], {
+      env: { PATH: "/usr/bin:/bin", HEIGE_CAPTURE: capture },
+    }),
+    (error) => error.code === 64,
+  );
+
+  await assert.rejects(
+    run("/bin/zsh", [launcher, "--restart", "one", "two"], {
       env: { PATH: "/usr/bin:/bin", HEIGE_CAPTURE: capture },
     }),
     (error) => error.code === 64,
@@ -900,6 +1159,8 @@ test("lifecycle shell entrypoints contain no independent process or service muta
     "pause.command",
     "resume.command",
     "restore.command",
+    "close-skin.command",
+    "repair-skin.command",
     "disable-persist.command",
     "lib/launch-codex.zsh",
   ];
